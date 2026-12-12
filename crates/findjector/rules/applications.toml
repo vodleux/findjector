@@ -1,0 +1,365 @@
+[[product]]
+id = "phpmyadmin"
+name = "phpMyAdmin"
+category = "admin_panel"
+cpe = ["phpmyadmin:phpmyadmin"]
+
+[[rule]]
+product = "phpmyadmin"
+kind = "cookie"
+pattern = '^(?:phpMyAdmin|pma_lang|pmaUser-\d+)$'
+
+[[rule]]
+product = "phpmyadmin"
+kind = "body"
+pattern = '<title>phpMyAdmin\s*</title>'
+
+[[product]]
+id = "grafana"
+name = "Grafana"
+category = "monitoring"
+cpe = ["grafana:grafana"]
+eol = "grafana"
+
+[[rule]]
+product = "grafana"
+kind = "body"
+pattern = '"buildInfo":\{[^{}]{0,400}?"version":"(\d+\.\d+\.\d+)"'
+version = 1
+
+[[rule]]
+product = "grafana"
+kind = "body"
+pattern = 'window\.grafanaBootData\s*='
+
+[[product]]
+id = "jenkins"
+name = "Jenkins"
+category = "ci"
+cpe = ["jenkins:jenkins"]
+exact_components = 2
+
+[[rule]]
+product = "jenkins"
+kind = "header"
+key = "x-jenkins"
+pattern = '^(\d+\.\d+(?:\.\d+)?)$'
+version = 1
+
+[[rule]]
+product = "jenkins"
+kind = "header"
+key = "x-hudson"
+pattern = '.'
+
+[[product]]
+id = "gitlab"
+name = "GitLab"
+category = "devops"
+cpe = ["gitlab:gitlab"]
+eol = "gitlab"
+
+[[rule]]
+product = "gitlab"
+kind = "body"
+pattern = '<meta content="GitLab" property="og:site_name">'
+
+[[rule]]
+product = "gitlab"
+kind = "cookie"
+pattern = '^_gitlab_session$'
+
+[[product]]
+id = "confluence"
+name = "Atlassian Confluence"
+category = "collaboration"
+cpe = ["atlassian:confluence_server", "atlassian:confluence_data_center"]
+eol = "confluence"
+
+[[rule]]
+product = "confluence"
+kind = "header"
+key = "x-confluence-request-time"
+pattern = '^\d+$'
+
+[[rule]]
+product = "confluence"
+kind = "body"
+pattern = '<meta name="confluence-request-time"'
+
+[[probe]]
+product = "confluence"
+path = "/login.action"
+pattern = '<meta name="ajs-version-number" content="(\d+\.\d+\.\d+)">'
+version = 1
+
+[[product]]
+id = "jira"
+name = "Atlassian Jira"
+category = "issue_tracker"
+cpe = ["atlassian:jira_server", "atlassian:jira_data_center"]
+eol = "jira-software"
+
+[[rule]]
+product = "jira"
+kind = "cookie"
+pattern = '^atlassian\.xsrf\.token$'
+
+[[rule]]
+product = "jira"
+kind = "body"
+pattern = '<meta name="application-name" content="JIRA"'
+
+[[probe]]
+product = "jira"
+path = "/rest/api/2/serverInfo"
+pattern = '"version"\s*:\s*"(\d+\.\d+\.\d+)"'
+version = 1
+
+[[product]]
+id = "sonarqube"
+name = "SonarQube"
+category = "devops"
+cpe = ["sonarsource:sonarqube"]
+
+[[rule]]
+product = "sonarqube"
+kind = "body"
+pattern = '<title>SonarQube</title>'
+
+[[probe]]
+product = "sonarqube"
+path = "/api/server/version"
+pattern = '^(\d+\.\d+\.\d+)(?:\.\d+)?\s*$'
+version = 1
+
+[[product]]
+id = "kibana"
+name = "Kibana"
+category = "monitoring"
+cpe = ["elastic:kibana"]
+eol = "kibana"
+
+[[rule]]
+product = "kibana"
+kind = "header"
+key = "kbn-version"
+pattern = '^(\d+\.\d+\.\d+)$'
+version = 1
+
+[[rule]]
+product = "kibana"
+kind = "header"
+key = "kbn-name"
+pattern = '.'
+
+[[product]]
+id = "roundcube"
+name = "Roundcube Webmail"
+category = "webmail"
+cpe = ["roundcube:webmail"]
+
+[[rule]]
+product = "roundcube"
+kind = "cookie"
+pattern = '^roundcube_sessid$'
+
+[[rule]]
+product = "roundcube"
+kind = "body"
+pattern = 'rcmail\.set_env\('
+
+[[product]]
+id = "mattermost"
+name = "Mattermost"
+category = "collaboration"
+cpe = ["mattermost:mattermost_server"]
+
+[[rule]]
+product = "mattermost"
+kind = "header"
+key = "x-version-id"
+pattern = '^(\d+\.\d+\.\d+)\.'
+version = 1
+
+[[product]]
+id = "discourse"
+name = "Discourse"
+category = "forum"
+cpe = ["discourse:discourse"]
+
+[[rule]]
+product = "discourse"
+kind = "meta"
+pattern = '(?i)^Discourse(?:\s+(\d+\.\d+\.\d+(?:\.beta\d+)?))?'
+version = 1
+
+[[product]]
+id = "zabbix"
+name = "Zabbix"
+category = "monitoring"
+cpe = ["zabbix:zabbix"]
+eol = "zabbix"
+
+[[rule]]
+product = "zabbix"
+kind = "body"
+pattern = '(?i)<title>[^<]{0,80}Zabbix[^<]{0,40}</title>'
+
+[[product]]
+id = "keycloak"
+name = "Keycloak"
+category = "identity"
+cpe = ["redhat:keycloak"]
+eol = "keycloak"
+
+[[rule]]
+product = "keycloak"
+kind = "cookie"
+pattern = '^(?:KEYCLOAK_SESSION|AUTH_SESSION_ID|KC_RESTART)$'
+
+[[product]]
+id = "plesk"
+name = "Plesk"
+category = "hosting_panel"
+cpe = ["plesk:plesk"]
+
+[[rule]]
+product = "plesk"
+kind = "header"
+key = "x-powered-by"
+pattern = '(?i)^PleskLin'
+
+[[product]]
+id = "cpanel"
+name = "cPanel"
+category = "hosting_panel"
+cpe = ["cpanel:cpanel"]
+
+[[rule]]
+product = "cpanel"
+kind = "cookie"
+pattern = '^(?:cpsession|cprelogin|whostmgrsession)$'
+
+[[product]]
+id = "elasticsearch"
+name = "Elasticsearch"
+category = "database"
+cpe = ["elastic:elasticsearch"]
+eol = "elasticsearch"
+exact_components = 3
+
+[[rule]]
+product = "elasticsearch"
+kind = "body"
+pattern = '(?s)"number"\s*:\s*"(\d+\.\d+\.\d+)"[^{}]{0,600}\}[^{}]{0,200}"tagline"\s*:\s*"You Know, for Search"'
+version = 1
+
+[[rule]]
+product = "elasticsearch"
+kind = "header"
+key = "x-elastic-product"
+pattern = '^Elasticsearch$'
+
+[[product]]
+id = "solr"
+name = "Apache Solr"
+category = "search_engine"
+cpe = ["apache:solr"]
+eol = "solr"
+exact_components = 3
+
+[[rule]]
+product = "solr"
+kind = "body"
+pattern = '<title>Solr Admin</title>'
+
+[[probe]]
+product = "solr"
+path = "/solr/admin/info/system?wt=json"
+pattern = '"solr-spec-version"\s*:\s*"(\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "gitea"
+name = "Gitea"
+category = "devops"
+cpe = ["gitea:gitea"]
+exact_components = 3
+
+[[rule]]
+product = "gitea"
+kind = "cookie"
+pattern = '^i_like_gitea$'
+
+[[rule]]
+product = "gitea"
+kind = "body"
+pattern = '(?s)Powered by Gitea.{0,200}?Version:\s*(?:<a[^>]{0,200}>)?\s*(\d+\.\d+\.\d+)'
+version = 1
+
+[[rule]]
+product = "gitea"
+kind = "body"
+pattern = 'href="https://about\.gitea\.com"'
+
+[[product]]
+id = "liferay"
+name = "Liferay Portal"
+category = "portal"
+cpe = ["liferay:liferay_portal"]
+exact_components = 3
+
+[[rule]]
+product = "liferay"
+kind = "header"
+key = "liferay-portal"
+pattern = '(?i)\bLiferay\b[^0-9]{0,60}(\d+\.\d+\.\d+(?:\.\d+)?)'
+version = 1
+
+[[product]]
+id = "exchange"
+name = "Microsoft Exchange Server"
+category = "mail_server"
+version_note = "The build number identifies the cumulative update; NVD lists Exchange by release and update name, so look the build up in Microsoft's Exchange build table"
+exact_components = 3
+
+[[rule]]
+product = "exchange"
+kind = "header"
+key = "x-owa-version"
+pattern = '^(\d+\.\d+\.\d+)(?:\.\d+)?$'
+version = 1
+
+[[rule]]
+product = "exchange"
+kind = "body"
+pattern = '/owa/auth/(\d+\.\d+\.\d+)(?:\.\d+)?/themes/'
+version = 1
+
+[[product]]
+id = "sharepoint"
+name = "Microsoft SharePoint"
+category = "collaboration"
+version_note = "The build number identifies the installed update; NVD lists SharePoint by release name, so look the build up in Microsoft's SharePoint update list"
+exact_components = 3
+
+[[rule]]
+product = "sharepoint"
+kind = "header"
+key = "microsoftsharepointteamservices"
+pattern = '^(\d+\.\d+\.\d+)(?:\.\d+)?'
+version = 1
+
+[[product]]
+id = "vbulletin"
+name = "vBulletin"
+category = "forum"
+cpe = ["vbulletin:vbulletin"]
+exact_components = 3
+
+[[rule]]
+product = "vbulletin"
+kind = "meta"
+pattern = '(?i)^vBulletin(?:\s+(\d+\.\d+\.\d+))?'
+version = 1

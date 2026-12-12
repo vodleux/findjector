@@ -1,0 +1,935 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use url::Url;
+
+use crate::intel::nvd::is_valid_cve_id;
+use crate::messages;
+use crate::terminal::{Cell, Column, Table, Tone};
+
+use super::host_rank;
+use super::model::{
+    Confidence, ContentKind, ContentRecord, ContentSource, CveFinding, HostReport, ScanReport,
+    Severity, SubdomainSource, TakeoverStatus, Technology,
+};
+
+const MAX_SUBDOMAIN_ROWS: usize = 60;
+const MAX_TECHNOLOGY_ROWS: usize = 40;
+const MAX_CVE_ROWS: usize = 30;
+const MAX_POSTURE_ROWS: usize = 30;
+const MAX_NOTABLE_PATHS: usize = 25;
+const MAX_PATH_HOST_ROWS: usize = 30;
+const MAX_SOURCES_SHOWN: usize = 2;
+const MAX_HOSTS_NAMED: usize = 3;
+const FULL_ROW_LIMIT: usize = 1_000;
+
+pub fn tables(report: &ScanReport, full: bool) -> Vec<Table> {
+    [
+        overview(report),
+        subdomains(report, full),
+        technologies(report, full),
+        vulnerabilities(report, full),
+        exposures(report, full),
+        takeovers(report),
+        posture(report, full),
+        path_overview(report, full),
+        notable_paths(report, full),
+        secrets(report, full),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|mut table| {
+        if full {
+            table.wrap_flexible();
+        }
+        table
+    })
+    .collect()
+}
+
+fn cap(limit: usize, full: bool) -> usize {
+    if full { FULL_ROW_LIMIT } else { limit }
+}
+
+pub fn render(report: &ScanReport, width: usize, colour: bool) -> Vec<String> {
+    let tables = tables(report, false);
+    let mut lines = vec![String::new()];
+    for table in &tables {
+        lines.extend(table.render(width, colour));
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn count_cell(value: usize, risky: Tone) -> Cell {
+    let tone = if value == 0 { Tone::Dim } else { risky };
+    Cell::new(&value.to_string(), tone)
+}
+
+fn status_cell(status: u16) -> Cell {
+    let tone = match status {
+        200..=299 => Tone::Good,
+        300..=399 => Tone::Info,
+        401 | 403 => Tone::Warn,
+        400..=499 => Tone::Dim,
+        500..=599 => Tone::Bad,
+        _ => Tone::Plain,
+    };
+    Cell::new(&status.to_string(), tone).signal()
+}
+
+fn severity_cell(severity: Severity) -> Cell {
+    match severity {
+        Severity::High => Cell::new("high", Tone::Bad),
+        Severity::Medium => Cell::new("medium", Tone::Warn),
+        Severity::Low => Cell::new("low", Tone::Info),
+        Severity::Info => Cell::new("info", Tone::Dim),
+    }
+    .signal()
+}
+
+fn severity_rank(severity: Severity) -> u8 {
+    match severity {
+        Severity::High => 0,
+        Severity::Medium => 1,
+        Severity::Low => 2,
+        Severity::Info => 3,
+    }
+}
+
+fn confidence_cell(confidence: Confidence) -> Cell {
+    match confidence {
+        Confidence::High => Cell::new("high", Tone::Good),
+        Confidence::Medium => Cell::new("medium", Tone::Plain),
+        Confidence::Low => Cell::new("low", Tone::Dim),
+    }
+}
+
+fn subdomain_source(source: SubdomainSource) -> &'static str {
+    match source {
+        SubdomainSource::Target => "target",
+        SubdomainSource::CrtSh => "crt.sh",
+        SubdomainSource::CertSpotter => "certspotter",
+        SubdomainSource::Archive => "archive",
+        SubdomainSource::Dns => "dns",
+        SubdomainSource::Cname => "cname",
+        SubdomainSource::Certificate => "tls cert",
+        SubdomainSource::Http => "http ref",
+        SubdomainSource::Permutation => "permutation",
+        SubdomainSource::Wordlist => "wordlist",
+    }
+}
+
+fn content_source(source: ContentSource) -> &'static str {
+    match source {
+        ContentSource::Seed => "seed",
+        ContentSource::Crawl => "crawl",
+        ContentSource::Redirect => "redirect",
+        ContentSource::Wordlist => "wordlist",
+        ContentSource::Learned => "learned",
+        ContentSource::Fingerprint => "fingerprint",
+        ContentSource::Robots => "robots",
+        ContentSource::Sitemap => "sitemap",
+        ContentSource::Script => "javascript",
+        ContentSource::Header => "header",
+        ContentSource::Comment => "comment",
+        ContentSource::Archive => "archive",
+    }
+}
+
+fn kind_label(kind: ContentKind) -> &'static str {
+    match kind {
+        ContentKind::Page => "page",
+        ContentKind::Directory => "dir",
+        ContentKind::Asset => "asset",
+        ContentKind::File => "file",
+    }
+}
+
+fn addresses_text(addresses: &[String]) -> String {
+    match addresses.split_first() {
+        None => String::new(),
+        Some((first, [])) => first.clone(),
+        Some((first, rest)) => messages::view_extra_addresses(first, rest.len()),
+    }
+}
+
+fn hosts_text(names: &BTreeSet<String>, domain: &str, full: bool) -> String {
+    if names.len() == 1 {
+        return names.iter().next().cloned().unwrap_or_default();
+    }
+    let mut ordered: Vec<&str> = names.iter().map(String::as_str).collect();
+    ordered.sort_by_key(|name| host_rank(name, domain));
+    let shown: Vec<&str> = ordered
+        .into_iter()
+        .take(cap(MAX_HOSTS_NAMED, full))
+        .collect();
+    let mut text = shown.join(", ");
+    if names.len() > cap(MAX_HOSTS_NAMED, full) {
+        text.push_str(", …");
+    }
+    messages::view_hosts_list(names.len(), &text)
+}
+
+fn overflow(table: &mut Table, total: usize, shown: usize) {
+    if total > shown {
+        table.footer(&messages::view_more_rows(total.saturating_sub(shown)));
+    }
+}
+
+fn target_domain(report: &ScanReport) -> String {
+    let target = report.target.as_str().trim();
+    let host = Url::parse(target)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| {
+            target
+                .split(['/', ':'])
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        });
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn overview(report: &ScanReport) -> Option<Table> {
+    let summary = &report.summary;
+    let mut table = Table::new(
+        messages::VIEW_OVERVIEW,
+        vec![
+            Column::fixed(messages::VIEW_METRIC),
+            Column::fixed(messages::VIEW_VALUE).right(),
+            Column::fixed(messages::VIEW_METRIC),
+            Column::fixed(messages::VIEW_VALUE).right(),
+            Column::fixed(messages::VIEW_METRIC),
+            Column::fixed(messages::VIEW_VALUE).right(),
+        ],
+    );
+    let mut caption = messages::view_caption(
+        report.target.as_str(),
+        &messages::view_duration(report.duration_seconds),
+    );
+    if !summary.edge_services.is_empty() {
+        caption.push_str(&messages::view_behind(&summary.edge_services.join(", ")));
+    }
+    table.caption(&caption);
+    let grid: [[(&str, usize, Tone); 3]; 4] = [
+        [
+            (
+                messages::VIEW_METRIC_SUBDOMAINS,
+                summary.subdomains_found,
+                Tone::Plain,
+            ),
+            (
+                messages::VIEW_METRIC_TECHNOLOGIES,
+                summary.technologies,
+                Tone::Plain,
+            ),
+            (
+                messages::VIEW_METRIC_CVES,
+                summary.potential_cves,
+                Tone::Bad,
+            ),
+        ],
+        [
+            (messages::VIEW_METRIC_LIVE, summary.live_hosts, Tone::Good),
+            (
+                messages::VIEW_METRIC_VERSIONS,
+                summary.versions_identified,
+                Tone::Plain,
+            ),
+            (
+                messages::VIEW_METRIC_KEV,
+                summary.known_exploited_cves,
+                Tone::Critical,
+            ),
+        ],
+        [
+            (
+                messages::VIEW_METRIC_PATHS,
+                summary.content_records,
+                Tone::Plain,
+            ),
+            (
+                messages::VIEW_METRIC_ENDPOINTS,
+                summary.javascript_endpoints,
+                Tone::Plain,
+            ),
+            (
+                messages::VIEW_METRIC_EXPLOITS,
+                summary.cves_with_public_exploit,
+                Tone::Bad,
+            ),
+        ],
+        [
+            (
+                messages::VIEW_METRIC_POSTURE,
+                summary.posture_findings,
+                Tone::Warn,
+            ),
+            (
+                messages::VIEW_METRIC_EXPOSURES,
+                summary.exposures,
+                Tone::Bad,
+            ),
+            (
+                messages::VIEW_METRIC_EOL,
+                summary.end_of_life_products,
+                Tone::Warn,
+            ),
+        ],
+    ];
+    for row in grid {
+        let mut cells = Vec::new();
+        for (label, value, tone) in row {
+            cells.push(Cell::plain(label));
+            cells.push(count_cell(value, tone));
+        }
+        table.push(cells);
+    }
+    let extras = [
+        (
+            messages::VIEW_METRIC_TAKEOVERS,
+            summary.takeover_candidates,
+            Tone::Bad,
+        ),
+        (
+            messages::VIEW_METRIC_SECRETS,
+            summary.javascript_secrets,
+            Tone::Bad,
+        ),
+    ];
+    let mut cells = Vec::new();
+    for (label, value, tone) in extras {
+        cells.push(Cell::plain(label));
+        cells.push(count_cell(value, tone));
+    }
+    table.push(cells);
+    Some(table)
+}
+
+fn subdomains(report: &ScanReport, full: bool) -> Option<Table> {
+    let mut live: BTreeMap<&str, &HostReport> = BTreeMap::new();
+    for host in &report.hosts {
+        live.entry(host.host.as_str()).or_insert(host);
+    }
+    let records: BTreeMap<&str, _> = report
+        .subdomains
+        .records
+        .iter()
+        .map(|record| (record.name.as_str(), record))
+        .collect();
+    let mut names: BTreeSet<&str> = records
+        .iter()
+        .filter(|(_, record)| record.resolved)
+        .map(|(name, _)| *name)
+        .collect();
+    names.extend(live.keys().copied());
+    if names.is_empty() {
+        return None;
+    }
+    let domain = target_domain(report);
+    let mut ordered: Vec<&str> = names.into_iter().collect();
+    ordered.sort_by(|left, right| {
+        host_rank(left, &domain)
+            .cmp(&host_rank(right, &domain))
+            .then_with(|| live.contains_key(right).cmp(&live.contains_key(left)))
+            .then_with(|| left.cmp(right))
+    });
+    let from_discovery = !report.subdomains.records.is_empty();
+    let title = if from_discovery {
+        messages::VIEW_SUBDOMAINS
+    } else {
+        messages::VIEW_HOSTS
+    };
+    let mut table = Table::new(
+        title,
+        vec![
+            Column::fixed(messages::VIEW_HOST),
+            Column::flexible(messages::VIEW_ADDRESS, 9),
+            Column::fixed(messages::VIEW_HTTP).right(),
+            Column::flexible(messages::VIEW_SERVER, 10).shrink_first(),
+            Column::flexible(messages::VIEW_TITLE, 12),
+            Column::flexible(messages::VIEW_FOUND_VIA, 10).shrink_first(),
+        ],
+    );
+    if from_discovery {
+        table.caption(&messages::view_tables_caption(
+            report.summary.subdomains_found,
+            report.summary.subdomains_resolved,
+            report.summary.live_hosts,
+        ));
+    }
+    for name in ordered.iter().take(cap(MAX_SUBDOMAIN_ROWS, full)) {
+        let record = records.get(name);
+        let host = live.get(name);
+        let addresses = record
+            .map(|record| record.addresses.as_slice())
+            .filter(|addresses| !addresses.is_empty())
+            .or_else(|| host.map(|host| host.addresses.as_slice()))
+            .unwrap_or_default();
+        let sources: Vec<&str> = record
+            .map(|record| {
+                record
+                    .sources
+                    .iter()
+                    .take(cap(MAX_SOURCES_SHOWN, full))
+                    .map(|source| subdomain_source(*source))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (status, server, title) = match host {
+            Some(host) => {
+                let title = if (300..400).contains(&host.status) {
+                    Cell::new(
+                        &messages::view_redirect(host.final_url.as_str()),
+                        Tone::Info,
+                    )
+                } else {
+                    host.title.as_ref().map_or_else(
+                        || Cell::dim(messages::VIEW_NONE),
+                        |title| Cell::plain(title.as_str()),
+                    )
+                };
+                let server = host.server_banner.as_ref().map_or_else(
+                    || Cell::dim(messages::VIEW_NONE),
+                    |banner| Cell::plain(banner.as_str()),
+                );
+                (status_cell(host.status), server, title)
+            }
+            None => (
+                Cell::dim(messages::VIEW_NONE),
+                Cell::dim(messages::VIEW_NONE),
+                Cell::dim(messages::VIEW_NONE),
+            ),
+        };
+        let name_tone = if host.is_some() {
+            Tone::Bold
+        } else {
+            Tone::Plain
+        };
+        let sources = if sources.is_empty() && host_rank(name, &domain) == 0 {
+            vec![subdomain_source(SubdomainSource::Target)]
+        } else {
+            sources
+        };
+        table.push(vec![
+            Cell::new(name, name_tone),
+            Cell::dim(&addresses_text(addresses)),
+            status,
+            server,
+            title,
+            Cell::dim(&sources.join(", ")),
+        ]);
+    }
+    overflow(&mut table, ordered.len(), cap(MAX_SUBDOMAIN_ROWS, full));
+    let unresolved = report
+        .subdomains
+        .records
+        .iter()
+        .filter(|record| !record.resolved)
+        .count();
+    if table.len() >= ordered.len() {
+        if unresolved > 0 {
+            table.footer(&messages::view_unresolved(unresolved));
+        } else if let Some(wildcard) = &report.subdomains.wildcard {
+            table.footer(&messages::view_wildcard(wildcard.suppressed_candidates));
+        }
+    }
+    Some(table)
+}
+
+struct TechnologyGroup<'a> {
+    sample: &'a Technology,
+    hosts: BTreeSet<String>,
+    cves: BTreeSet<&'a str>,
+    kev: BTreeSet<&'a str>,
+}
+
+fn technologies(report: &ScanReport, full: bool) -> Option<Table> {
+    let domain = target_domain(report);
+    let mut groups: BTreeMap<(String, String), TechnologyGroup<'_>> = BTreeMap::new();
+    for host in &report.hosts {
+        for technology in &host.technologies {
+            let version = technology
+                .version
+                .as_ref()
+                .map(|version| version.as_str().to_owned())
+                .unwrap_or_default();
+            let group = groups
+                .entry((technology.name.clone(), version))
+                .or_insert_with(|| TechnologyGroup {
+                    sample: technology,
+                    hosts: BTreeSet::new(),
+                    cves: BTreeSet::new(),
+                    kev: BTreeSet::new(),
+                });
+            group.hosts.insert(host.host.as_str().to_owned());
+            for finding in &technology.findings {
+                group.cves.insert(finding.cve.as_str());
+                if finding.known_exploited.is_some() {
+                    group.kev.insert(finding.cve.as_str());
+                }
+            }
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<(&(String, String), &TechnologyGroup<'_>)> = groups.iter().collect();
+    ordered.sort_by(|(left_key, left), (right_key, right)| {
+        right
+            .kev
+            .len()
+            .cmp(&left.kev.len())
+            .then_with(|| right.cves.len().cmp(&left.cves.len()))
+            .then_with(|| left_key.1.is_empty().cmp(&right_key.1.is_empty()))
+            .then_with(|| left_key.cmp(right_key))
+    });
+    let mut table = Table::new(
+        messages::VIEW_TECHNOLOGIES,
+        vec![
+            Column::flexible(messages::VIEW_TECHNOLOGY, 20).keep(),
+            Column::flexible(messages::VIEW_VERSION, 7).keep(),
+            Column::flexible(messages::VIEW_CATEGORY, 8).shrink_first(),
+            Column::fixed(messages::VIEW_CONFIDENCE),
+            Column::flexible(messages::VIEW_HOSTS_COLUMN, 8).shrink_first(),
+            Column::fixed(messages::VIEW_CVES).right(),
+            Column::fixed(messages::VIEW_STATUS),
+        ],
+    );
+    for ((name, version), group) in ordered.iter().take(cap(MAX_TECHNOLOGY_ROWS, full)) {
+        let version_cell = if version.is_empty() {
+            Cell::dim(messages::VIEW_UNKNOWN)
+        } else {
+            Cell::new(version, Tone::Accent)
+        };
+        let cves = if group.kev.is_empty() {
+            count_cell(group.cves.len(), Tone::Bad)
+        } else {
+            Cell::new(
+                &messages::view_kev_count(group.cves.len(), group.kev.len()),
+                Tone::Critical,
+            )
+            .signal()
+        };
+        let status = match &group.sample.lifecycle {
+            Some(life) if life.end_of_life => {
+                Cell::new(messages::VIEW_END_OF_LIFE, Tone::Bad).signal()
+            }
+            Some(life) if life.behind_latest => life.latest_in_cycle.as_ref().map_or_else(
+                || Cell::dim(messages::VIEW_NONE),
+                |latest| Cell::new(&messages::view_latest(latest.as_str()), Tone::Warn),
+            ),
+            Some(_) => Cell::new(messages::VIEW_CURRENT, Tone::Good),
+            None => Cell::dim(messages::VIEW_NONE),
+        };
+        let hosts = if !full && group.hosts.len() > MAX_HOSTS_NAMED {
+            messages::view_host_count(group.hosts.len())
+        } else {
+            hosts_text(&group.hosts, &domain, full)
+        };
+        table.push(vec![
+            Cell::new(name, Tone::Bold),
+            version_cell,
+            Cell::dim(&group.sample.category.replace('_', " ")),
+            confidence_cell(group.sample.confidence),
+            Cell::plain(&hosts),
+            cves,
+            status,
+        ]);
+    }
+    overflow(&mut table, ordered.len(), cap(MAX_TECHNOLOGY_ROWS, full));
+    Some(table)
+}
+
+fn cvss_cell(finding: &CveFinding) -> Cell {
+    let Some(cvss) = &finding.cvss else {
+        return Cell::dim(messages::VIEW_NONE);
+    };
+    let tone = if cvss.score >= 9.0 {
+        Tone::Critical
+    } else if cvss.score >= 7.0 {
+        Tone::Bad
+    } else if cvss.score >= 4.0 {
+        Tone::Warn
+    } else {
+        Tone::Info
+    };
+    Cell::new(
+        &messages::view_score(cvss.score, &cvss.severity.as_str().to_ascii_lowercase()),
+        tone,
+    )
+    .signal()
+}
+
+fn vulnerabilities(report: &ScanReport, full: bool) -> Option<Table> {
+    let domain = target_domain(report);
+    let mut rows: BTreeMap<(String, String), (&CveFinding, String, BTreeSet<String>)> =
+        BTreeMap::new();
+    for host in &report.hosts {
+        for technology in &host.technologies {
+            let product = match &technology.version {
+                Some(version) => format!("{} {}", technology.name, version.as_str()),
+                None => technology.name.clone(),
+            };
+            for finding in &technology.findings {
+                let entry = rows
+                    .entry((finding.cve.as_str().to_owned(), product.clone()))
+                    .or_insert_with(|| (finding, product.clone(), BTreeSet::new()));
+                entry.2.insert(host.host.as_str().to_owned());
+            }
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<&(&CveFinding, String, BTreeSet<String>)> = rows.values().collect();
+    ordered.sort_by(|(left, _, _), (right, _, _)| {
+        right
+            .known_exploited
+            .is_some()
+            .cmp(&left.known_exploited.is_some())
+            .then_with(|| {
+                let left_score = left.cvss.as_ref().map_or(0.0, |cvss| cvss.score);
+                let right_score = right.cvss.as_ref().map_or(0.0, |cvss| cvss.score);
+                right_score.total_cmp(&left_score)
+            })
+            .then_with(|| left.cve.as_str().cmp(right.cve.as_str()))
+    });
+    let mut table = Table::new(
+        messages::VIEW_VULNERABILITIES,
+        vec![
+            Column::fixed(messages::VIEW_CVE),
+            Column::flexible(messages::VIEW_PRODUCT, 12).keep(),
+            Column::fixed(messages::VIEW_CVSS),
+            Column::fixed(messages::VIEW_EPSS).right(),
+            Column::fixed(messages::VIEW_KEV),
+            Column::fixed(messages::VIEW_EXPLOIT),
+            Column::flexible(messages::VIEW_HOSTS_COLUMN, 8).shrink_first(),
+        ],
+    );
+    for (finding, product, hosts) in ordered.iter().take(cap(MAX_CVE_ROWS, full)) {
+        let epss = finding.epss.as_ref().map_or_else(
+            || Cell::dim(messages::VIEW_NONE),
+            |epss| {
+                let percent = (epss.score * 1000.0).floor() / 10.0;
+                let tone = if epss.score >= 0.1 {
+                    Tone::Bad
+                } else {
+                    Tone::Plain
+                };
+                Cell::new(&messages::view_percent(percent), tone)
+            },
+        );
+        let kev = if finding.known_exploited.is_some() {
+            Cell::new(messages::VIEW_YES, Tone::Critical).signal()
+        } else {
+            Cell::dim(messages::VIEW_NONE)
+        };
+        let exploit = if finding.exploit_references.is_empty() {
+            Cell::dim(messages::VIEW_NONE)
+        } else {
+            Cell::new(&finding.exploit_references.len().to_string(), Tone::Bad)
+        };
+        table.push(vec![
+            if is_valid_cve_id(finding.cve.as_str()) {
+                Cell::new(finding.cve.as_str(), Tone::Bold).link(&format!(
+                    "https://nvd.nist.gov/vuln/detail/{}",
+                    finding.cve.as_str()
+                ))
+            } else {
+                Cell::new(finding.cve.as_str(), Tone::Bold)
+            },
+            Cell::plain(product),
+            cvss_cell(finding),
+            epss,
+            kev,
+            exploit,
+            Cell::plain(&hosts_text(hosts, &domain, full)),
+        ]);
+    }
+    overflow(&mut table, ordered.len(), cap(MAX_CVE_ROWS, full));
+    Some(table)
+}
+
+type ExposureKey = (u8, String, String);
+
+fn exposures(report: &ScanReport, full: bool) -> Option<Table> {
+    let domain = target_domain(report);
+    let mut groups: BTreeMap<ExposureKey, (Severity, u16, BTreeSet<String>)> = BTreeMap::new();
+    for host in &report.hosts {
+        for exposure in &host.exposures {
+            groups
+                .entry((
+                    severity_rank(exposure.severity),
+                    exposure.title.clone(),
+                    path_text(exposure.url.as_str()),
+                ))
+                .or_insert_with(|| (exposure.severity, exposure.status, BTreeSet::new()))
+                .2
+                .insert(host.host.as_str().to_owned());
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    let mut table = Table::new(
+        messages::VIEW_EXPOSURES,
+        vec![
+            Column::fixed(messages::VIEW_SEVERITY),
+            Column::flexible(messages::VIEW_FINDING, 20).keep(),
+            Column::fixed(messages::VIEW_PATH),
+            Column::fixed(messages::VIEW_HTTP).right(),
+            Column::flexible(messages::VIEW_HOSTS_COLUMN, 10).shrink_first(),
+        ],
+    );
+    for ((_, title, path), (severity, status, hosts)) in &groups {
+        table.push(vec![
+            severity_cell(*severity),
+            Cell::new(title, Tone::Bold),
+            Cell::plain(path),
+            status_cell(*status),
+            Cell::dim(&hosts_text(hosts, &domain, full)),
+        ]);
+    }
+    Some(table)
+}
+
+fn takeovers(report: &ScanReport) -> Option<Table> {
+    let mut table = Table::new(
+        messages::VIEW_TAKEOVERS,
+        vec![
+            Column::fixed(messages::VIEW_STATUS),
+            Column::flexible(messages::VIEW_SUBDOMAIN, 12),
+            Column::flexible(messages::VIEW_CNAME, 12),
+            Column::flexible(messages::VIEW_SERVICE, 8),
+        ],
+    );
+    for takeover in &report.subdomains.takeovers {
+        let status = match takeover.status {
+            TakeoverStatus::Likely => Cell::new(messages::VIEW_LIKELY, Tone::Critical).signal(),
+            TakeoverStatus::Possible => Cell::new(messages::VIEW_POSSIBLE, Tone::Warn).signal(),
+        };
+        table.push(vec![
+            status,
+            Cell::new(takeover.subdomain.as_str(), Tone::Bold),
+            Cell::plain(takeover.cname.as_str()),
+            Cell::plain(takeover.service.as_str()),
+        ]);
+    }
+    (!table.is_empty()).then_some(table)
+}
+
+fn posture(report: &ScanReport, full: bool) -> Option<Table> {
+    let domain = target_domain(report);
+    let mut groups: BTreeMap<(u8, String), (Severity, BTreeSet<String>)> = BTreeMap::new();
+    for host in &report.hosts {
+        for finding in &host.posture {
+            groups
+                .entry((severity_rank(finding.severity), finding.title.clone()))
+                .or_insert_with(|| (finding.severity, BTreeSet::new()))
+                .1
+                .insert(host.host.as_str().to_owned());
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    let mut table = Table::new(
+        messages::VIEW_POSTURE,
+        vec![
+            Column::fixed(messages::VIEW_SEVERITY),
+            Column::flexible(messages::VIEW_FINDING, 24).keep(),
+            Column::flexible(messages::VIEW_HOSTS_COLUMN, 16).shrink_first(),
+        ],
+    );
+    for ((_, title), (severity, hosts)) in groups.iter().take(cap(MAX_POSTURE_ROWS, full)) {
+        table.push(vec![
+            severity_cell(*severity),
+            Cell::plain(title),
+            Cell::dim(&hosts_text(hosts, &domain, full)),
+        ]);
+    }
+    overflow(&mut table, groups.len(), cap(MAX_POSTURE_ROWS, full));
+    Some(table)
+}
+
+fn ordered_hosts(report: &ScanReport) -> Vec<&HostReport> {
+    let domain = target_domain(report);
+    let mut hosts: Vec<&HostReport> = report.hosts.iter().collect();
+    hosts.sort_by(|left, right| {
+        host_rank(left.host.as_str(), &domain)
+            .cmp(&host_rank(right.host.as_str(), &domain))
+            .then_with(|| left.origin.as_str().cmp(right.origin.as_str()))
+    });
+    hosts
+}
+
+fn path_overview(report: &ScanReport, full: bool) -> Option<Table> {
+    let hosts: Vec<&HostReport> = ordered_hosts(report)
+        .into_iter()
+        .filter(|host| !host.content.is_empty())
+        .collect();
+    if hosts.is_empty() {
+        return None;
+    }
+    let mut table = Table::new(
+        messages::VIEW_PATHS,
+        vec![
+            Column::flexible(messages::VIEW_HOST, 14),
+            Column::fixed(messages::VIEW_PATHS_COLUMN).right(),
+            Column::fixed(messages::VIEW_PAGES).right(),
+            Column::fixed(messages::VIEW_DIRECTORIES).right(),
+            Column::fixed(messages::VIEW_FILES).right(),
+            Column::fixed(messages::VIEW_ASSETS).right(),
+            Column::fixed(messages::VIEW_BLOCKED).right(),
+        ],
+    );
+    table.caption(&messages::view_records_caption(
+        report.summary.content_records,
+    ));
+    for host in hosts.iter().take(cap(MAX_PATH_HOST_ROWS, full)) {
+        let count = |kind: ContentKind| {
+            host.content
+                .iter()
+                .filter(|record| record.kind == kind)
+                .count()
+        };
+        let blocked = host
+            .content
+            .iter()
+            .filter(|record| matches!(record.status, 401 | 403))
+            .count();
+        table.push(vec![
+            Cell::new(host.origin.as_str().trim_end_matches('/'), Tone::Bold),
+            Cell::plain(&host.content.len().to_string()),
+            count_cell(count(ContentKind::Page), Tone::Plain),
+            count_cell(count(ContentKind::Directory), Tone::Plain),
+            count_cell(count(ContentKind::File), Tone::Plain),
+            count_cell(count(ContentKind::Asset), Tone::Plain),
+            count_cell(blocked, Tone::Warn),
+        ]);
+    }
+    overflow(&mut table, hosts.len(), cap(MAX_PATH_HOST_ROWS, full));
+    Some(table)
+}
+
+fn is_notable(record: &ContentRecord) -> bool {
+    if record.kind == ContentKind::Asset {
+        return false;
+    }
+    if !matches!(record.status, 200..=299 | 401 | 403) {
+        return false;
+    }
+    Url::parse(record.url.as_str()).is_ok_and(|url| url.path() != "/" || url.query().is_some())
+}
+
+fn path_text(url: &str) -> String {
+    Url::parse(url).map_or_else(
+        |_| url.to_owned(),
+        |parsed| match parsed.query() {
+            Some(query) => format!("{}?{query}", parsed.path()),
+            None => parsed.path().to_owned(),
+        },
+    )
+}
+
+struct PathGroup {
+    first_host: usize,
+    status: u16,
+    kind: ContentKind,
+    hosts: BTreeSet<String>,
+    via: BTreeSet<&'static str>,
+}
+
+fn notable_paths(report: &ScanReport, full: bool) -> Option<Table> {
+    let domain = target_domain(report);
+    let mut groups: BTreeMap<(String, u16), PathGroup> = BTreeMap::new();
+    for (position, host) in ordered_hosts(report).into_iter().enumerate() {
+        for record in host.content.iter().filter(|record| is_notable(record)) {
+            let group = groups
+                .entry((path_text(record.url.as_str()), record.status))
+                .or_insert_with(|| PathGroup {
+                    first_host: position,
+                    status: record.status,
+                    kind: record.kind,
+                    hosts: BTreeSet::new(),
+                    via: BTreeSet::new(),
+                });
+            group.hosts.insert(host.host.as_str().to_owned());
+            group
+                .via
+                .extend(record.sources.iter().map(|source| content_source(*source)));
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<(&(String, u16), &PathGroup)> = groups.iter().collect();
+    ordered.sort_by(|(left_key, left), (right_key, right)| {
+        left.first_host
+            .cmp(&right.first_host)
+            .then_with(|| (left.status / 100).cmp(&(right.status / 100)))
+            .then_with(|| left_key.cmp(right_key))
+    });
+    let mut table = Table::new(
+        messages::VIEW_NOTABLE_PATHS,
+        vec![
+            Column::flexible(messages::VIEW_PATH, 24).keep(),
+            Column::fixed(messages::VIEW_HTTP).right(),
+            Column::fixed(messages::VIEW_KIND),
+            Column::flexible(messages::VIEW_FOUND_VIA, 10),
+            Column::flexible(messages::VIEW_HOSTS_COLUMN, 16).shrink_first(),
+        ],
+    );
+    for ((path, _), group) in ordered.iter().take(cap(MAX_NOTABLE_PATHS, full)) {
+        let via: Vec<&str> = group.via.iter().copied().collect();
+        table.push(vec![
+            Cell::new(path, Tone::Bold),
+            status_cell(group.status),
+            Cell::dim(kind_label(group.kind)),
+            Cell::dim(&via.join(", ")),
+            Cell::dim(&hosts_text(&group.hosts, &domain, full)),
+        ]);
+    }
+    overflow(&mut table, ordered.len(), cap(MAX_NOTABLE_PATHS, full));
+    Some(table)
+}
+
+fn secrets(report: &ScanReport, full: bool) -> Option<Table> {
+    let domain = target_domain(report);
+    let mut groups: BTreeMap<(String, String, String), BTreeSet<String>> = BTreeMap::new();
+    for host in &report.hosts {
+        for secret in &host.javascript.secrets {
+            groups
+                .entry((
+                    secret.kind.clone(),
+                    path_text(secret.url.as_str()),
+                    secret.masked.as_str().to_owned(),
+                ))
+                .or_default()
+                .insert(host.host.as_str().to_owned());
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    let mut table = Table::new(
+        messages::VIEW_SECRETS,
+        vec![
+            Column::fixed(messages::VIEW_TYPE),
+            Column::fixed(messages::VIEW_LOCATION),
+            Column::flexible(messages::VIEW_VALUE, 8),
+            Column::flexible(messages::VIEW_HOSTS_COLUMN, 10).shrink_first(),
+        ],
+    );
+    for ((kind, path, masked), hosts) in &groups {
+        table.push(vec![
+            Cell::new(kind, Tone::Bad),
+            Cell::plain(path),
+            Cell::dim(masked),
+            Cell::dim(&hosts_text(hosts, &domain, full)),
+        ]);
+    }
+    Some(table)
+}

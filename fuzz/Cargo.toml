@@ -1,0 +1,85 @@
+[package]
+name = "findjector-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+findjector = { path = "../crates/findjector" }
+url = "2.5"
+serde_json = "1.0"
+regex = "1.13"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "sanitize"
+path = "fuzz_targets/sanitize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "version"
+path = "fuzz_targets/version.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cpe"
+path = "fuzz_targets/cpe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html"
+path = "fuzz_targets/html.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "discovery_parsers"
+path = "fuzz_targets/discovery_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "intel_feeds"
+path = "fuzz_targets/intel_feeds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules"
+path = "fuzz_targets/rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "report_json"
+path = "fuzz_targets/report_json.rs"
+test = false
+doc = false
+bench = false

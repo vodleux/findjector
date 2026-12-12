@@ -1,0 +1,294 @@
+[[product]]
+id = "wordpress"
+name = "WordPress"
+category = "cms"
+cpe = ["wordpress:wordpress"]
+eol = "wordpress"
+exact_components = 2
+
+[[rule]]
+product = "wordpress"
+kind = "meta"
+pattern = '(?i)^WordPress(?:\s+(\d+\.\d+(?:\.\d+)?))?'
+version = 1
+
+[[rule]]
+product = "wordpress"
+kind = "body"
+pattern = '(?i)/wp-(?:content/(?:themes|plugins|uploads)|includes)/'
+
+[[rule]]
+product = "wordpress"
+kind = "script"
+pattern = '/wp-includes/(?:js/wp-emoji-release|js/wp-embed|css/dist/block-library/style|css/dashicons)[^?#]*\?ver=(\d+\.\d+(?:\.\d+)?)(?:&|$)'
+version = 1
+
+[[rule]]
+product = "wordpress"
+kind = "header"
+key = "link"
+pattern = '(?i)<[^>]{1,300}/wp-json/>;\s*rel="https://api\.w\.org/"'
+
+[[rule]]
+product = "wordpress"
+kind = "url"
+pattern = '^/wp-(?:login\.php|admin/|content/|includes/|json/)'
+
+[[probe]]
+product = "wordpress"
+path = "/feed/"
+pattern = '<generator>https?://wordpress\.org/\?v=(\d+\.\d+(?:\.\d+)?)</generator>'
+version = 1
+
+[[probe]]
+product = "wordpress"
+path = "/wp-links-opml.php"
+pattern = 'generator="WordPress/(\d+\.\d+(?:\.\d+)?)"'
+version = 1
+
+[[product]]
+id = "drupal"
+name = "Drupal"
+category = "cms"
+cpe = ["drupal:drupal"]
+osv = ["Packagist:drupal/core"]
+eol = "drupal"
+exact_components = 2
+
+[[rule]]
+product = "drupal"
+kind = "meta"
+pattern = '(?i)^Drupal(?:\s+(\d+(?:\.\d+){0,2}))?'
+version = 1
+
+[[rule]]
+product = "drupal"
+kind = "header"
+key = "x-generator"
+pattern = '(?i)^Drupal(?:\s+(\d+(?:\.\d+){0,2}))?'
+version = 1
+
+[[rule]]
+product = "drupal"
+kind = "header"
+key = "x-drupal-cache"
+pattern = '.'
+
+[[rule]]
+product = "drupal"
+kind = "header"
+key = "x-drupal-dynamic-cache"
+pattern = '.'
+
+[[rule]]
+product = "drupal"
+kind = "body"
+pattern = '(?:data-drupal-selector=|jQuery\.extend\(Drupal\.settings|/sites/(?:default|all)/(?:files|modules|themes)/)'
+
+[[probe]]
+product = "drupal"
+path = "/CHANGELOG.txt"
+pattern = '(?m)^Drupal (\d+\.\d+(?:\.\d+)?), \d{4}-\d{2}-\d{2}'
+version = 1
+
+[[probe]]
+product = "drupal"
+path = "/core/CHANGELOG.txt"
+pattern = '(?m)^Drupal (\d+\.\d+\.\d+), \d{4}-\d{2}-\d{2}'
+version = 1
+
+[[product]]
+id = "joomla"
+name = "Joomla!"
+category = "cms"
+cpe = ["joomla:joomla!"]
+eol = "joomla"
+exact_components = 3
+
+[[rule]]
+product = "joomla"
+kind = "meta"
+pattern = '(?i)^Joomla!'
+
+[[rule]]
+product = "joomla"
+kind = "body"
+pattern = '(?:/media/jui/js/|/media/system/js/core(?:\.min)?\.js|"joomla-script-options)'
+
+[[probe]]
+product = "joomla"
+path = "/administrator/manifests/files/joomla.xml"
+pattern = '<version>(\d+\.\d+\.\d+)</version>'
+version = 1
+
+[[probe]]
+product = "joomla"
+path = "/language/en-GB/en-GB.xml"
+pattern = '<version>(\d+\.\d+\.\d+)</version>'
+version = 1
+
+[[product]]
+id = "magento"
+name = "Magento"
+category = "ecommerce"
+cpe = ["magento:magento", "adobe:commerce"]
+exact_components = 3
+
+[[rule]]
+product = "magento"
+kind = "body"
+pattern = '(?:text/x-magento-init|/static/version\d+/frontend/|Mage\.Cookies)'
+
+[[probe]]
+product = "magento"
+path = "/magento_version"
+pattern = '^Magento/(\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "typo3"
+name = "TYPO3"
+category = "cms"
+cpe = ["typo3:typo3"]
+eol = "typo3"
+
+[[rule]]
+product = "typo3"
+kind = "meta"
+pattern = '(?i)^TYPO3\b'
+
+[[rule]]
+product = "typo3"
+kind = "meta"
+pattern = '(?i)^TYPO3 (\d+\.\d+(?:\.\d+)?) CMS'
+version = 1
+
+[[rule]]
+product = "typo3"
+kind = "body"
+pattern = '/typo3(?:conf|temp)/'
+
+[[product]]
+id = "ghost"
+name = "Ghost"
+category = "cms"
+cpe = ["ghost:ghost"]
+osv = ["npm:ghost"]
+
+[[rule]]
+product = "ghost"
+kind = "meta"
+pattern = '(?i)^Ghost(?:\s+(\d+\.\d+(?:\.\d+)?))?'
+version = 1
+
+[[product]]
+id = "mediawiki"
+name = "MediaWiki"
+category = "wiki"
+cpe = ["mediawiki:mediawiki"]
+eol = "mediawiki"
+
+[[rule]]
+product = "mediawiki"
+kind = "meta"
+pattern = '(?i)^MediaWiki(?:\s+(\d+\.\d+\.\d+))?'
+version = 1
+
+[[product]]
+id = "prestashop"
+name = "PrestaShop"
+category = "ecommerce"
+cpe = ["prestashop:prestashop"]
+
+[[rule]]
+product = "prestashop"
+kind = "cookie"
+pattern = '^PrestaShop-[0-9a-f]{16,64}$'
+
+[[rule]]
+product = "prestashop"
+kind = "meta"
+pattern = '(?i)^PrestaShop\b'
+
+[[product]]
+id = "opencart"
+name = "OpenCart"
+category = "ecommerce"
+cpe = ["opencart:opencart"]
+
+[[rule]]
+product = "opencart"
+kind = "cookie"
+pattern = '^OCSESSID$'
+
+[[rule]]
+product = "opencart"
+kind = "body"
+pattern = 'index\.php\?route=(?:common|product|checkout)/'
+
+[[product]]
+id = "shopify"
+name = "Shopify"
+category = "ecommerce"
+
+[[rule]]
+product = "shopify"
+kind = "header"
+key = "x-shopid"
+pattern = '^\d+$'
+
+[[rule]]
+product = "shopify"
+kind = "body"
+pattern = '//cdn\.shopify\.com/s/'
+
+[[product]]
+id = "wix"
+name = "Wix"
+category = "site_builder"
+
+[[rule]]
+product = "wix"
+kind = "header"
+key = "x-wix-request-id"
+pattern = '.'
+
+[[product]]
+id = "squarespace"
+name = "Squarespace"
+category = "site_builder"
+
+[[rule]]
+product = "squarespace"
+kind = "body"
+pattern = '//static1\.squarespace\.com/'
+
+[[product]]
+id = "moodle"
+name = "Moodle"
+category = "lms"
+cpe = ["moodle:moodle"]
+eol = "moodle"
+
+[[rule]]
+product = "moodle"
+kind = "cookie"
+pattern = '^MoodleSession'
+
+[[product]]
+id = "nextcloud"
+name = "Nextcloud Server"
+category = "collaboration"
+cpe = ["nextcloud:nextcloud_server"]
+eol = "nextcloud"
+
+[[rule]]
+product = "nextcloud"
+kind = "cookie"
+pattern = '^(?:nc_sameSiteCookie(?:lax|strict)|oc_sessionPassphrase)$'
+
+[[probe]]
+product = "nextcloud"
+path = "/status.php"
+pattern = '"versionstring":"(\d+\.\d+\.\d+)".{0,200}?"productname":"Nextcloud"'
+version = 1

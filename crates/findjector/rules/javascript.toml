@@ -1,0 +1,208 @@
+[[product]]
+id = "jquery"
+name = "jQuery"
+category = "javascript_library"
+cpe = ["jquery:jquery"]
+osv = ["npm:jquery"]
+exact_components = 3
+
+[[rule]]
+product = "jquery"
+kind = "script"
+pattern = '(?i)/jquery[.-](\d+\.\d+\.\d+)(?:\.slim)?(?:\.min)?\.js(?:[?#]|$)'
+version = 1
+
+[[rule]]
+product = "jquery"
+kind = "script"
+pattern = '(?i)/(?:jquery@|jquery/)(\d+\.\d+\.\d+)/(?:dist/)?jquery(?:\.slim)?(?:\.min)?\.js'
+version = 1
+
+[[rule]]
+product = "jquery"
+kind = "javascript"
+pattern = '/\*!\s*jQuery v(\d+\.\d+\.\d+)'
+version = 1
+
+[[rule]]
+product = "jquery"
+kind = "javascript"
+pattern = '\* jQuery JavaScript Library v(\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "jquery_ui"
+name = "jQuery UI"
+category = "javascript_library"
+cpe = ["jqueryui:jquery_ui"]
+osv = ["npm:jquery-ui"]
+exact_components = 3
+
+[[rule]]
+product = "jquery_ui"
+kind = "script"
+pattern = '(?i)/jquery-ui[.-](\d+\.\d+\.\d+)(?:\.custom)?(?:\.min)?\.js'
+version = 1
+
+[[rule]]
+product = "jquery_ui"
+kind = "script"
+pattern = '(?i)/(?:jqueryui/|jquery-ui@|jquery-ui-dist@)(\d+\.\d+\.\d+)/'
+version = 1
+
+[[rule]]
+product = "jquery_ui"
+kind = "javascript"
+pattern = '/\*!\s*jQuery UI - v(\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "bootstrap"
+name = "Bootstrap"
+category = "javascript_library"
+cpe = ["getbootstrap:bootstrap"]
+osv = ["npm:bootstrap"]
+exact_components = 3
+
+[[rule]]
+product = "bootstrap"
+kind = "script"
+pattern = '(?i)/(?:bootstrap@|bootstrap/|twitter-bootstrap/)(\d+\.\d+\.\d+)/'
+version = 1
+
+[[rule]]
+product = "bootstrap"
+kind = "javascript"
+pattern = '\*\s*Bootstrap v(\d+\.\d+\.\d+) \('
+version = 1
+
+[[product]]
+id = "angularjs"
+name = "AngularJS"
+category = "javascript_library"
+cpe = ["angularjs:angular.js"]
+osv = ["npm:angular"]
+eol = "angularjs"
+exact_components = 3
+
+[[rule]]
+product = "angularjs"
+kind = "script"
+pattern = '(?i)/(?:angularjs/|angular\.js/|angular@)(1\.\d+\.\d+)/angular(?:\.min)?\.js'
+version = 1
+
+[[rule]]
+product = "angularjs"
+kind = "javascript"
+pattern = '@license AngularJS v(\d+\.\d+\.\d+)'
+version = 1
+
+[[rule]]
+product = "angularjs"
+kind = "body"
+pattern = '\sng-app(?:=|\s|>)'
+
+[[product]]
+id = "angular"
+name = "Angular"
+category = "javascript_framework"
+cpe = ["angular:angular"]
+osv = ["npm:@angular/core"]
+eol = "angular"
+
+[[rule]]
+product = "angular"
+kind = "body"
+pattern = 'ng-version="(\d+\.\d+\.\d+)"'
+version = 1
+
+[[product]]
+id = "react"
+name = "React"
+category = "javascript_framework"
+cpe = ["facebook:react"]
+osv = ["npm:react", "npm:react-dom"]
+
+[[rule]]
+product = "react"
+kind = "body"
+pattern = '(?:data-reactroot|data-reactid=)'
+
+[[rule]]
+product = "react"
+kind = "script"
+pattern = '(?i)/react(?:-dom)?@(\d+\.\d+\.\d+)/'
+version = 1
+
+[[product]]
+id = "vue"
+name = "Vue.js"
+category = "javascript_framework"
+osv = ["npm:vue"]
+eol = "vue"
+
+[[rule]]
+product = "vue"
+kind = "javascript"
+pattern = '\*\s*Vue\.js v(\d+\.\d+\.\d+)'
+version = 1
+
+[[rule]]
+product = "vue"
+kind = "script"
+pattern = '(?i)/vue@(\d+\.\d+\.\d+)/'
+version = 1
+
+[[product]]
+id = "lodash"
+name = "Lodash"
+category = "javascript_library"
+cpe = ["lodash:lodash"]
+osv = ["npm:lodash"]
+exact_components = 3
+
+[[rule]]
+product = "lodash"
+kind = "script"
+pattern = '(?i)/(?:lodash@|lodash\.js/)(\d+\.\d+\.\d+)/'
+version = 1
+
+[[product]]
+id = "moment"
+name = "Moment.js"
+category = "javascript_library"
+cpe = ["momentjs:moment"]
+osv = ["npm:moment"]
+exact_components = 3
+
+[[rule]]
+product = "moment"
+kind = "script"
+pattern = '(?i)/(?:moment@|moment\.js/)(\d+\.\d+\.\d+)/'
+version = 1
+
+[[rule]]
+product = "moment"
+kind = "javascript"
+pattern = '//! moment\.js\s*(?://! )?version : (\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "dompurify"
+name = "DOMPurify"
+category = "javascript_library"
+cpe = ["cure53:dompurify"]
+osv = ["npm:dompurify"]
+exact_components = 3
+
+[[rule]]
+product = "dompurify"
+kind = "javascript"
+pattern = '@license DOMPurify (\d+\.\d+\.\d+)'
+version = 1
+
+[[rule]]
+product = "dompurify"
+kind = "script"
+pattern = '(?i)/dompurify@(\d+\.\d+\.\d+)/'
+version = 1

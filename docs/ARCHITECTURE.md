@@ -1,0 +1,107 @@
+# Architecture
+
+Findjector is one Rust binary built from a library crate (`crates/findjector`) and a test fixture crate (`crates/hostile-target`). The library is split into hardened infrastructure, discovery and analysis stages, and output.
+
+## Pipeline
+
+```text
+target ─► scope ─► subdomains ─────────► live probe ─► per-host jobs (parallel) ─┬─► intel ─► reports
+                   CT, Wayback, DNS         (redirects)   content engine          │   NVD + OSV
+                   records, CNAMEs,                       fingerprint + probes    │
+                   wordlist, permutations,                WordPress extensions    │
+                   per-zone brute force                   exposure + posture      │
+                        ▲                                                         │
+                        └──── names from pages, scripts, headers, redirects, ─────┘
+                              certificates (up to `discovery_rounds` rounds)
+                                                                   takeover checks (all records)
+```
+
+Discovery is iterative. After the first round of hosts is scanned, every in-scope host name those hosts referenced (links to other subdomains, absolute URLs in JavaScript, host names inside page text and headers such as CSP and CORS, redirect hops, TLS certificate names) is resolved, followed through its CNAME chain, permuted, probed and scanned. Rounds stop when no new names appear or the configured number of rounds is reached; `--max-hosts` caps the total.
+
+Each host job owns its fingerprint collector, so hosts run in parallel without shared mutable state. Finished hosts are written to the checkpoint file when `--resume` is used. The checkpoint is marked complete only after every report has been written. The first Ctrl-C stops new work and writes a partial report; a second Ctrl-C exits immediately.
+
+## Modules
+
+| Module | Responsibility |
+| --- | --- |
+| `cli`, `main` | Commands, flags, exit codes, Ctrl-C handling |
+| `cancel` | Shared cancellation signal; interrupts throttle waits, HTTP requests and intel downloads |
+| `config` | Config file, environment, bounded settings, scan plan |
+| `scope` | Target parsing, domain-tree scope, address classification and policy |
+| `net` | HTTP client (scope and address checks on every request and redirect, caps, retries, throttling), DNS resolver, body decoding |
+| `posture` | Header, cookie, CORS and plain-HTTP login checks, TLS certificate summary, favicon hash |
+| `net::cert` | Bounded DER reader for the peer certificate: names, issuer, validity |
+| `sanitize` | `SafeText`, terminal escape stripping, secret masking, URL redaction, Markdown escaping |
+| `markup` | Streaming HTML analysis: title, generator tags, links, base URL, tag-structure hash, entity decoding |
+| `fsio` | Atomic owner-only writes, private directories, bounded reads, ownership hand-back under sudo |
+| `discovery::subdomain` | crt.sh, CertSpotter, Wayback Machine, DNS record names, CNAME expansion, wordlist, permutations, per-zone brute force, wildcard detection per zone |
+| `discovery::probe` | Live origin detection |
+| `discovery::content` | Unified crawl and wordlist engine with per-directory calibration |
+| `discovery::soft404` | Response shapes and baseline judgement |
+| `discovery::robots`, `sitemap`, `javascript` | Bounded parsers that feed the content engine |
+| `fingerprint` | Rule engine, version reconciliation, confidence, version probes |
+| `fingerprint::rules` | Rule file schema, validation and compilation (built-in and external) |
+| `fingerprint::wordpress` | Plugin and theme enumeration |
+| `exposure` | Content-verified exposure checks |
+| `takeover` | Dangling CNAME and unclaimed-resource detection |
+| `intel` | Cache, update, version comparison, CPE parsing, NVD matching, OSV advisories and CVSS 3.x scoring, KEV, EPSS, Exploit-DB, end-of-life |
+| `report` | Model (schema 3), JSON, Markdown, HTML, SARIF, CSV, diff, terminal tables |
+| `output`, `terminal` | Live status line and stage log on standard error, width-aware Unicode tables, colour handling |
+| `state` | Checkpoints for `--resume` |
+| `messages` | Every user-facing string; `messages::report` holds report labels |
+
+## Content engine
+
+The engine keeps one queue for everything it fetches. Seeds, crawled links, redirects, `robots.txt` entries, sitemap URLs and endpoints extracted from JavaScript are treated as discovered. Wordlist and learned words are treated as guesses.
+
+Before a directory is brute forced it is calibrated: two random names, a random sub-directory, random names with common and learned extensions, and random hidden names. Their responses become the directory's baseline. A guess is kept only when its status or structure differs from the baseline. When a run of guesses starts to look identical, the directory is recalibrated and earlier guesses that now match the baseline are removed.
+
+Responses with 429 or 503 are never used as a baseline. A throttled fetch is retried once and then counted as failed. The host is abandoned after 15 consecutive connection failures or 60 consecutive throttled answers.
+
+`/robots.txt` and `/sitemap.xml` are requested on every origin but only kept when their content is a real robots file or sitemap. Fingerprint body rules ignore text that merely echoes the requested path, and URL rules only run on responses the engine has confirmed as real content.
+
+Traps are cut off by path length, repeating segments, numeric sibling limits and query-shape limits. Budgets cap requests, time, directories and URLs per host.
+
+## Fingerprinting
+
+Rules come from TOML files embedded in the binary (`crates/findjector/rules`) and from optional external files. Each rule names a product, a signal kind and a linear-time regular expression with an optional version group. Header rules are indexed by header name. Body, script, URL, cookie, meta and JavaScript rules are prefiltered with a `RegexSet`, so each response is scanned once per kind.
+
+Versions from all signals are reconciled. A shorter version that is a prefix of a longer one supports it. Incompatible versions mark the result as conflicting. Confidence depends on exactness, on the number of independent signal sources and on distribution markers.
+
+## Intel
+
+`findjector update` stores feeds under the cache directory (`~/.cache/findjector` by default) with owner-only permissions:
+
+| Source | File | Considered stale after |
+| --- | --- | --- |
+| NVD (per `vendor:product`, tracked per file) | `nvd/<vendor>__<product>.json` | 14 days |
+| CISA KEV | `kev/catalog.json` | 7 days |
+| EPSS | `epss/scores.csv.gz` | 7 days |
+| Exploit-DB | `exploitdb/files_exploits.csv` | 30 days |
+| endoflife.date (tracked per file) | `eol/<slug>.json` | 30 days |
+| OSV (per `ecosystem:package`, tracked per file) | `osv/<ecosystem>__<package>.json` | 7 days |
+
+NVD is queried with `virtualMatchString=cpe:2.3:a:<vendor>:<product>`. Matching walks every configuration. A record matches only if a vulnerable CPE entry for the same vendor and product either lists the exact version (and any range given with it) or has at least one range bound that contains it; entries with no bounds are skipped. Each configuration is then evaluated with its node and configuration operators as three-valued logic: entries for the detected product are true or false, entries for other products are unknown and become conditions, and negated nodes turn their conditions into "not" conditions. A configuration that evaluates to false is dropped, and an unconditional configuration is preferred over a conditional one.
+
+OSV is queried with `POST /v1/query` for the whole package (all pages), on the intel client only; the client used for targets refuses to send anything but `GET`. An advisory matches when the package's affected entry for the same ecosystem lists the exact version or a `SEMVER`/`ECOSYSTEM` range contains it (`introduced`, `fixed` and `last_affected` events, several branches per range). A range with an event that cannot be parsed is ignored rather than guessed. Advisories already reported through NVD under the same CVE are not repeated, and CVSS 3.x vectors are scored with the specification's formula.
+
+## Design choices
+
+- `lol_html` is used for HTML parsing because it streams with a fixed memory budget.
+- rustls is the only TLS stack. Certificate verification is on unless `--insecure` is given for the target; intel sources always verify.
+- Progress goes to standard error, summaries to standard output, and reports only to files.
+- On an interactive terminal, progress is one animated status line that is redrawn in place; finished stages and hosts are printed above it. Every cell in the terminal tables passes through the same escape filter as other terminal output.
+- No subprocesses, no plugins with code, no network access beyond the target scope and the fixed intel sources.
+
+## Defaults
+
+| Setting | Default | Hard limit |
+| --- | --- | --- |
+| Requests per second per host | 10 | 1000 |
+| Concurrent connections per host | 4 | 64 |
+| Hosts in parallel | 2 | 16 |
+| Requests per host (content) | 2000 | 1,000,000 |
+| Minutes per host | 10 | 1440 |
+| Response body | 2 MiB raw, 4 MiB decoded | |
+| Response headers | 100 headers, 64 KiB | |
+| Redirects | 5 | |

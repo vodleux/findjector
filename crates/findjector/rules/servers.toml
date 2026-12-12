@@ -1,0 +1,460 @@
+[[product]]
+id = "php"
+name = "PHP"
+category = "language"
+cpe = ["php:php"]
+eol = "php"
+exact_components = 3
+
+[[rule]]
+product = "php"
+kind = "header"
+key = "x-powered-by"
+pattern = '(?i)\bPHP/(\d+\.\d+\.\d+)'
+version = 1
+
+[[rule]]
+product = "php"
+kind = "header"
+key = "x-powered-by"
+pattern = '(?i)^PHP(?:/(\d+\.\d+))?\b'
+version = 1
+
+[[rule]]
+product = "php"
+kind = "header"
+key = "server"
+pattern = '(?i)\bPHP/(\d+\.\d+\.\d+)'
+version = 1
+
+[[rule]]
+product = "php"
+kind = "cookie"
+pattern = '^PHPSESSID$'
+
+[[rule]]
+product = "php"
+kind = "url"
+pattern = '(?i)\.php$'
+
+[[product]]
+id = "apache_httpd"
+name = "Apache HTTP Server"
+category = "web_server"
+cpe = ["apache:http_server"]
+eol = "apache-http-server"
+exact_components = 3
+
+[[rule]]
+product = "apache_httpd"
+kind = "header"
+key = "server"
+pattern = '(?i)^Apache(?:/(\d+\.\d+(?:\.\d+)?))?(?:\s|$)'
+version = 1
+
+[[rule]]
+product = "apache_httpd"
+kind = "body"
+pattern = '<address>Apache/(\d+\.\d+\.\d+)[^<]{0,120}Server at [^<]{1,200}</address>'
+version = 1
+
+[[product]]
+id = "nginx"
+name = "nginx"
+category = "web_server"
+cpe = ["f5:nginx", "nginx:nginx"]
+eol = "nginx"
+exact_components = 3
+
+[[rule]]
+product = "nginx"
+kind = "header"
+key = "server"
+pattern = '(?i)^nginx(?:/(\d+\.\d+(?:\.\d+)?))?'
+version = 1
+
+[[rule]]
+product = "nginx"
+kind = "body"
+pattern = '<hr><center>nginx/(\d+\.\d+\.\d+)</center>'
+version = 1
+
+[[product]]
+id = "iis"
+name = "Microsoft IIS"
+category = "web_server"
+cpe = ["microsoft:internet_information_services"]
+exact_components = 2
+
+[[rule]]
+product = "iis"
+kind = "header"
+key = "server"
+pattern = '(?i)^Microsoft-IIS(?:/(\d+\.\d+))?'
+version = 1
+
+[[product]]
+id = "litespeed"
+name = "LiteSpeed Web Server"
+category = "web_server"
+cpe = ["litespeedtech:litespeed_web_server"]
+
+[[rule]]
+product = "litespeed"
+kind = "header"
+key = "server"
+pattern = '(?i)^LiteSpeed(?:/(\d+\.\d+\.\d+))?'
+version = 1
+
+[[rule]]
+product = "litespeed"
+kind = "header"
+key = "x-litespeed-cache"
+pattern = '.'
+
+[[product]]
+id = "lighttpd"
+name = "lighttpd"
+category = "web_server"
+cpe = ["lighttpd:lighttpd"]
+
+[[rule]]
+product = "lighttpd"
+kind = "header"
+key = "server"
+pattern = '(?i)^lighttpd(?:/(\d+\.\d+\.\d+))?'
+version = 1
+
+[[product]]
+id = "openresty"
+name = "OpenResty"
+category = "web_server"
+cpe = ["openresty:openresty"]
+exact_components = 4
+
+[[rule]]
+product = "openresty"
+kind = "header"
+key = "server"
+pattern = '(?i)^openresty(?:/(\d+\.\d+\.\d+(?:\.\d+)?))?'
+version = 1
+
+[[product]]
+id = "caddy"
+name = "Caddy"
+category = "web_server"
+cpe = ["caddyserver:caddy"]
+
+[[rule]]
+product = "caddy"
+kind = "header"
+key = "server"
+pattern = '(?i)^Caddy\b'
+
+[[product]]
+id = "tomcat"
+name = "Apache Tomcat"
+category = "application_server"
+cpe = ["apache:tomcat"]
+eol = "tomcat"
+exact_components = 3
+
+[[rule]]
+product = "tomcat"
+kind = "body"
+pattern = '<h3>Apache Tomcat/(\d+\.\d+\.\d+)</h3>'
+version = 1
+
+[[rule]]
+product = "tomcat"
+kind = "header"
+key = "server"
+pattern = '(?i)^Apache-Coyote/'
+
+[[product]]
+id = "jetty"
+name = "Eclipse Jetty"
+category = "application_server"
+cpe = ["eclipse:jetty"]
+eol = "eclipse-jetty"
+exact_components = 3
+
+[[rule]]
+product = "jetty"
+kind = "header"
+key = "server"
+pattern = '(?i)^Jetty(?:\((\d+\.\d+\.\d+))?'
+version = 1
+
+[[rule]]
+product = "jetty"
+kind = "body"
+pattern = 'Powered by Jetty:// (\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "openssl"
+name = "OpenSSL"
+category = "library"
+cpe = ["openssl:openssl"]
+eol = "openssl"
+scheme = "openssl"
+exact_components = 3
+
+[[rule]]
+product = "openssl"
+kind = "header"
+key = "server"
+pattern = '(?i)\bOpenSSL/(\d+\.\d+\.\d+[a-z]{0,2})'
+version = 1
+
+[[product]]
+id = "mod_ssl"
+name = "mod_ssl"
+category = "web_server_module"
+cpe = ["modssl:mod_ssl"]
+
+[[rule]]
+product = "mod_ssl"
+kind = "header"
+key = "server"
+pattern = '(?i)\bmod_ssl/(\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "varnish"
+name = "Varnish Cache"
+category = "cache"
+cpe = ["varnish_cache_project:varnish_cache", "varnish-cache:varnish"]
+
+[[rule]]
+product = "varnish"
+kind = "header"
+key = "via"
+pattern = '(?i)varnish(?:\s*\(Varnish/(\d+\.\d+)\))?'
+version = 1
+
+[[rule]]
+product = "varnish"
+kind = "header"
+key = "x-varnish"
+pattern = '^\d+'
+
+[[product]]
+id = "envoy"
+name = "Envoy"
+category = "proxy"
+cpe = ["envoyproxy:envoy"]
+
+[[rule]]
+product = "envoy"
+kind = "header"
+key = "server"
+pattern = '(?i)^envoy$'
+
+[[rule]]
+product = "envoy"
+kind = "header"
+key = "x-envoy-upstream-service-time"
+pattern = '^\d+'
+
+[[product]]
+id = "squid"
+name = "Squid"
+category = "proxy"
+cpe = ["squid-cache:squid"]
+
+[[rule]]
+product = "squid"
+kind = "header"
+key = "server"
+pattern = '(?i)^squid(?:/(\d+\.\d+(?:\.\d+)?))?'
+version = 1
+
+[[product]]
+id = "gunicorn"
+name = "Gunicorn"
+category = "application_server"
+cpe = ["gunicorn:gunicorn"]
+osv = ["PyPI:gunicorn"]
+
+[[rule]]
+product = "gunicorn"
+kind = "header"
+key = "server"
+pattern = '(?i)^gunicorn(?:/(\d+\.\d+\.\d+))?'
+version = 1
+
+[[product]]
+id = "werkzeug"
+name = "Werkzeug"
+category = "application_server"
+cpe = ["palletsprojects:werkzeug"]
+osv = ["PyPI:werkzeug"]
+
+[[rule]]
+product = "werkzeug"
+kind = "header"
+key = "server"
+pattern = '(?i)^Werkzeug(?:/(\d+\.\d+\.\d+))?'
+version = 1
+
+[[product]]
+id = "python"
+name = "Python"
+category = "language"
+cpe = ["python:python"]
+eol = "python"
+
+[[rule]]
+product = "python"
+kind = "header"
+key = "server"
+pattern = '(?i)\bPython/(\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "kestrel"
+name = "Kestrel"
+category = "web_server"
+
+[[rule]]
+product = "kestrel"
+kind = "header"
+key = "server"
+pattern = '(?i)^Kestrel$'
+
+[[product]]
+id = "webmin"
+name = "Webmin"
+category = "application"
+cpe = ["webmin:webmin"]
+
+[[rule]]
+product = "webmin"
+kind = "header"
+key = "server"
+pattern = '(?i)^MiniServ(?:/(\d+\.\d+(?:\.\d+)?))?'
+version = 1
+
+[[product]]
+id = "java_servlet"
+name = "Java Servlet container"
+category = "application_server"
+
+[[rule]]
+product = "java_servlet"
+kind = "cookie"
+pattern = '^JSESSIONID$'
+
+[[rule]]
+product = "java_servlet"
+kind = "url"
+pattern = '(?i)\.(?:jsp|jspx|do|action)$'
+
+[[product]]
+id = "tengine"
+name = "Tengine"
+category = "web_server"
+cpe = ["alibaba:tengine"]
+exact_components = 3
+
+[[rule]]
+product = "tengine"
+kind = "header"
+key = "server"
+pattern = '(?i)^Tengine(?:/(\d+\.\d+\.\d+))?'
+version = 1
+
+[[product]]
+id = "webrick"
+name = "WEBrick"
+category = "web_server"
+cpe = ["ruby-lang:webrick"]
+exact_components = 3
+
+[[rule]]
+product = "webrick"
+kind = "header"
+key = "server"
+pattern = '(?i)^WEBrick(?:/(\d+\.\d+\.\d+))?'
+version = 1
+
+[[product]]
+id = "ruby"
+name = "Ruby"
+category = "language"
+cpe = ["ruby-lang:ruby"]
+eol = "ruby"
+exact_components = 3
+
+[[rule]]
+product = "ruby"
+kind = "header"
+key = "server"
+pattern = '(?i)\bRuby/(\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "passenger"
+name = "Phusion Passenger"
+category = "application_server"
+cpe = ["phusion:passenger"]
+exact_components = 3
+
+[[rule]]
+product = "passenger"
+kind = "header"
+key = "x-powered-by"
+pattern = '(?i)\bPhusion Passenger(?:\(R\))?(?:\s+(\d+\.\d+\.\d+))?'
+version = 1
+
+[[rule]]
+product = "passenger"
+kind = "header"
+key = "server"
+pattern = '(?i)\bPhusion[_ ]Passenger(?:\(R\))?(?:[/ ](\d+\.\d+\.\d+))?'
+version = 1
+
+[[product]]
+id = "mod_perl"
+name = "mod_perl"
+category = "web_server_module"
+cpe = ["apache:mod_perl"]
+exact_components = 3
+
+[[rule]]
+product = "mod_perl"
+kind = "header"
+key = "server"
+pattern = '(?i)\bmod_perl/(\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "perl"
+name = "Perl"
+category = "language"
+cpe = ["perl:perl"]
+eol = "perl"
+exact_components = 3
+
+[[rule]]
+product = "perl"
+kind = "header"
+key = "server"
+pattern = '(?i)\bPerl/v?(\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "mod_wsgi"
+name = "mod_wsgi"
+category = "web_server_module"
+cpe = ["modwsgi:mod_wsgi"]
+exact_components = 3
+
+[[rule]]
+product = "mod_wsgi"
+kind = "header"
+key = "server"
+pattern = '(?i)\bmod_wsgi/(\d+\.\d+\.\d+)'
+version = 1

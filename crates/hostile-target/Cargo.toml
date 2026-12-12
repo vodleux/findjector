@@ -1,0 +1,19 @@
+[package]
+name = "hostile-target"
+description = "Local hostile HTTP and DNS target for Findjector tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "hostile-target"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1.1"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }

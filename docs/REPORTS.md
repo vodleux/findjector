@@ -1,0 +1,62 @@
+# Reports
+
+Every scan prints a summary to standard output and can write five formats. Use `-o DIR` to write them all with the name `findjector-<target>.<ext>`. With `--jsonl FILE`, a JSON Lines stream is also written while the scan runs.
+
+| Format | Flag | Use |
+| --- | --- | --- |
+| JSON | `--json` | Complete data, input for `findjector diff` and automation |
+| Markdown | `--markdown` | Reading and pasting into tickets |
+| HTML | `--html` | Self-contained report, dark theme, no scripts |
+| SARIF 2.1.0 | `--sarif` | GitHub code scanning and other SARIF viewers |
+| CSV | `--csv` | Spreadsheets (one row per technology, CVE, exposure, posture finding, content item and takeover candidate) |
+| JSON Lines | `--jsonl` | Streaming: `host` events as hosts finish, then `findings` and `target` events per target |
+
+## JSON schema (version 3)
+
+Top level:
+
+| Field | Description |
+| --- | --- |
+| `schema_version` | `3`; `findjector diff` also reads version 2 reports |
+| `tool` | Name and version |
+| `target`, `started_at`, `finished_at`, `duration_seconds`, `interrupted` | Run metadata |
+| `settings` | Limits and stages used |
+| `intel_sources` | Availability, age and staleness of each intel source |
+| `subdomains` | `records` (name, sources, addresses, CNAME chain, wildcard and live flags), `wildcard`, `takeovers` |
+
+Subdomain `sources` say how a name was found: `target`, `crt_sh`, `cert_spotter`, `archive` (Wayback Machine), `dns` (NS, MX, SOA, SPF, DMARC or SRV records), `cname` (another record's CNAME chain), `certificate` (a TLS certificate seen during the scan), `http` (referenced by a scanned page, script, header or redirect), `permutation` and `wordlist`. Names that only come from `permutation` or `wordlist` are dropped when they match a wildcard; names from `http`, `certificate`, `permutation` or `wordlist` are dropped when they do not resolve.
+| `hosts` | One entry per live origin |
+| `notes` | Warnings and information from every stage |
+| `summary` | Counts and edge services |
+
+Each host contains `content` (URL, status, kind, length, sources, reason for keeping it), `technologies`, `exposures`, `posture` (check, title, severity, URL, evidence), `tls` (subject, issuer, certificate names, validity dates, days remaining), `favicon_hash` (the Shodan `http.favicon.hash` value), `javascript` (endpoints, published source maps, masked secrets) and request statistics.
+
+Content `sources` are `seed`, `crawl`, `redirect`, `robots`, `sitemap`, `script` (JavaScript endpoints), `header` (`Link`, `Content-Location` or `Refresh`), `comment` (a link inside an HTML comment), `archive` (Wayback Machine), `fingerprint`, `wordlist` and `learned`.
+
+Posture findings never contain cookie values or other secrets; cookies are named, with the missing attributes. Cookies that are being deleted (empty value, `Max-Age=0` or an expiry in 1970) are not reported. A Content-Security-Policy delivered in a `<meta http-equiv>` tag counts for script checks but not for framing, because browsers ignore `frame-ancestors` there.
+
+The `sources` of a content record list every discovery method that reached the URL before the host's budget ran out, so they can differ between two scans of the same host. `findjector diff` compares records by URL and status, not by their sources.
+
+Each technology contains its version, `confidence` and the reason for it, every signal that supported it (kind, URL, evidence), the CPE, lifecycle data (`end_of_life`, latest release in the cycle, whether the detected version is behind it) and `findings`.
+
+Each finding contains the CVE identifier (or the OSV advisory identifier when the advisory has no CVE), a statement, the summary, CVSS, CISA KEV data, EPSS, Exploit-DB references, the exact NVD configuration and range or the OSV advisory that matched, and caveats. CVSS for OSV advisories is computed from their CVSS 3.x vector.
+
+## Diff
+
+```sh
+findjector diff old.json new.json
+findjector diff old.json new.json --json
+findjector diff old.json new.json --fail-on-new
+```
+
+The diff lists added and removed subdomains, live hosts, content, technologies, CVE findings, exposures, posture findings and takeover candidates, plus version changes for the same product on the same host. With `--fail-on-new` it exits with code `3` when the newer report adds a CVE finding, exposure, posture finding or takeover candidate.
+
+## JSON Lines events
+
+```json
+{"event":"host","target":"example.com","host":{"origin":"https://www.example.com/", "...": "..."}}
+{"event":"findings","target":"example.com","origin":"https://www.example.com/","technologies":["..."]}
+{"event":"target","target":"example.com","interrupted":false,"summary":{"...": "..."},"subdomains":{"...": "..."}}
+```
+
+The file must not exist when the scan starts; Findjector creates it with owner-only permissions. CVE matching happens after every host has been scanned, so `host` events carry technologies and versions without findings, and one `findings` event per host follows with the matched CVEs before the `target` event.

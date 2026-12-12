@@ -1,0 +1,453 @@
+pub mod csv;
+pub mod detail;
+pub mod diff;
+pub mod html;
+pub mod markdown;
+pub mod model;
+pub mod sarif;
+pub mod view;
+
+use std::io;
+use std::path::Path;
+
+use crate::cli::FailLevel;
+use crate::fsio;
+use crate::messages;
+use crate::output::Console;
+use crate::terminal;
+
+use model::{CveFinding, ScanReport, Severity, Summary, TakeoverStatus};
+
+const MAX_REPORT_BYTES: u64 = 256 * 1024 * 1024;
+
+fn invalid_data(error: &impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+pub fn to_json(report: &ScanReport) -> io::Result<String> {
+    serde_json::to_string_pretty(report).map_err(|error| invalid_data(&error))
+}
+
+pub fn write_json(path: &Path, report: &ScanReport) -> io::Result<()> {
+    fsio::write_atomic(path, to_json(report)?.as_bytes())
+}
+
+pub fn write_markdown(path: &Path, report: &ScanReport) -> io::Result<()> {
+    fsio::write_atomic(path, markdown::render(report).as_bytes())
+}
+
+pub fn write_html(path: &Path, report: &ScanReport) -> io::Result<()> {
+    fsio::write_atomic(path, html::render(report).as_bytes())
+}
+
+pub fn write_sarif(path: &Path, report: &ScanReport) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(&sarif::build(report))
+        .map_err(|error| invalid_data(&error))?;
+    fsio::write_atomic(path, text.as_bytes())
+}
+
+pub fn write_csv(path: &Path, report: &ScanReport) -> io::Result<()> {
+    fsio::write_atomic(path, &csv::render(report)?)
+}
+
+pub fn read_json(path: &Path) -> io::Result<ScanReport> {
+    let bytes = fsio::read_bounded(path, MAX_REPORT_BYTES)?;
+    let report: ScanReport =
+        serde_json::from_slice(&bytes).map_err(|error| invalid_data(&error))?;
+    if !(model::OLDEST_READABLE_SCHEMA..=model::SCHEMA_VERSION).contains(&report.schema_version) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            messages::report_schema_mismatch(report.schema_version, model::SCHEMA_VERSION),
+        ));
+    }
+    Ok(report)
+}
+
+fn severity_level(severity: Severity) -> Option<FailLevel> {
+    match severity {
+        Severity::Info => None,
+        Severity::Low => Some(FailLevel::Low),
+        Severity::Medium => Some(FailLevel::Medium),
+        Severity::High => Some(FailLevel::High),
+    }
+}
+
+fn cve_level(finding: &CveFinding) -> FailLevel {
+    if finding.known_exploited.is_some() {
+        return FailLevel::Critical;
+    }
+    match finding.cvss.as_ref().map(|cvss| cvss.score) {
+        Some(score) if score >= 9.0 => FailLevel::Critical,
+        Some(score) if score >= 7.0 => FailLevel::High,
+        Some(score) if score >= 4.0 => FailLevel::Medium,
+        Some(_) => FailLevel::Low,
+        None => FailLevel::Medium,
+    }
+}
+
+pub fn worst_level(report: &ScanReport) -> Option<FailLevel> {
+    let mut levels: Vec<FailLevel> = Vec::new();
+    for host in &report.hosts {
+        for technology in &host.technologies {
+            levels.extend(technology.findings.iter().map(cve_level));
+        }
+        levels.extend(
+            host.exposures
+                .iter()
+                .filter_map(|exposure| severity_level(exposure.severity)),
+        );
+        levels.extend(
+            host.posture
+                .iter()
+                .filter_map(|finding| severity_level(finding.severity)),
+        );
+        if !host.javascript.secrets.is_empty() {
+            levels.push(FailLevel::High);
+        }
+    }
+    for takeover in &report.subdomains.takeovers {
+        levels.push(match takeover.status {
+            TakeoverStatus::Likely => FailLevel::High,
+            _ => FailLevel::Medium,
+        });
+    }
+    levels.into_iter().max()
+}
+
+pub(crate) fn host_rank(host: &str, domain: &str) -> u8 {
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case(domain) {
+        0
+    } else if host
+        .strip_prefix("www.")
+        .is_some_and(|rest| rest.eq_ignore_ascii_case(domain))
+    {
+        1
+    } else {
+        2
+    }
+}
+
+pub fn print_summary(console: &Console, report: &ScanReport) {
+    if console.is_quiet() {
+        return;
+    }
+    let lines = view::render(report, terminal::stdout_width(), terminal::stdout_colour());
+    console.block(&lines);
+    for note in &report.notes {
+        if matches!(note.level, model::NoteLevel::Warning) {
+            console.warn(note.message.as_str());
+        }
+    }
+    for source in &report.intel_sources {
+        if source.stale {
+            console.warn(&messages::intel_stale_warning(
+                source.source.as_str(),
+                source.age_days.unwrap_or(0),
+            ));
+        }
+    }
+}
+
+pub fn compute_summary(report: &ScanReport) -> Summary {
+    let mut summary = Summary {
+        subdomains_found: report.subdomains.records.len(),
+        subdomains_resolved: report
+            .subdomains
+            .records
+            .iter()
+            .filter(|record| record.resolved)
+            .count(),
+        takeover_candidates: report.subdomains.takeovers.len(),
+        live_hosts: report.hosts.len(),
+        ..Summary::default()
+    };
+    let mut edge = std::collections::BTreeSet::new();
+    for host in &report.hosts {
+        summary.content_records = summary.content_records.saturating_add(host.content.len());
+        summary.exposures = summary.exposures.saturating_add(host.exposures.len());
+        summary.posture_findings = summary.posture_findings.saturating_add(host.posture.len());
+        summary.javascript_endpoints = summary
+            .javascript_endpoints
+            .saturating_add(host.javascript.endpoints.len());
+        summary.javascript_secrets = summary
+            .javascript_secrets
+            .saturating_add(host.javascript.secrets.len());
+        for tech in &host.technologies {
+            if matches!(tech.category.as_str(), "cdn" | "waf") {
+                edge.insert(tech.name.clone());
+                continue;
+            }
+            summary.technologies = summary.technologies.saturating_add(1);
+            if tech.version.is_some() {
+                summary.versions_identified = summary.versions_identified.saturating_add(1);
+            }
+            if tech.lifecycle.as_ref().is_some_and(|life| life.end_of_life) {
+                summary.end_of_life_products = summary.end_of_life_products.saturating_add(1);
+            }
+            for finding in &tech.findings {
+                summary.potential_cves = summary.potential_cves.saturating_add(1);
+                if finding.known_exploited.is_some() {
+                    summary.known_exploited_cves = summary.known_exploited_cves.saturating_add(1);
+                }
+                if !finding.exploit_references.is_empty() {
+                    summary.cves_with_public_exploit =
+                        summary.cves_with_public_exploit.saturating_add(1);
+                }
+            }
+        }
+    }
+    summary.edge_services = edge.into_iter().collect();
+    summary
+}
+
+#[cfg(test)]
+pub mod fixtures {
+    use super::model::*;
+    use crate::sanitize::SafeText;
+
+    pub fn hostile_text() -> &'static str {
+        "<script>alert(1)</script>\u{1b}]0;x\u{07}=cmd|' /C calc'!A0 [x](javascript:alert(1)) | ` *"
+    }
+
+    pub fn report() -> ScanReport {
+        let hostile = SafeText::from_untrusted(hostile_text());
+        let finding = CveFinding {
+            cve: SafeText::from_trusted("CVE-2024-4577"),
+            statement: "potentially affected".to_owned(),
+            summary: hostile.clone(),
+            published: Some(SafeText::from_trusted("2024-06-09")),
+            cvss: Some(CvssScore {
+                version: SafeText::from_trusted("3.1"),
+                score: 9.8,
+                severity: SafeText::from_trusted("CRITICAL"),
+                vector: SafeText::from_trusted("CVSS:3.1/AV:N"),
+            }),
+            known_exploited: Some(KnownExploited {
+                date_added: SafeText::from_trusted("2024-06-12"),
+                ransomware_use: true,
+            }),
+            epss: Some(EpssScore {
+                score: 0.94,
+                percentile: 0.99,
+            }),
+            exploit_references: vec![ExploitReference {
+                edb_id: 52047,
+                title: hostile.clone(),
+                url: "https://www.exploit-db.com/exploits/52047".to_owned(),
+                verified: true,
+            }],
+            match_evidence: SafeText::from_trusted("range"),
+            caveats: vec![SafeText::from_trusted("caveat")],
+        };
+        let technology = Technology {
+            product: "php".to_owned(),
+            name: "PHP".to_owned(),
+            category: "language".to_owned(),
+            version: Some(SafeText::from_trusted("7.4.3")),
+            confidence: Confidence::Medium,
+            confidence_reason: SafeText::from_trusted("single signal"),
+            distribution_hint: None,
+            signals: vec![SignalRecord {
+                kind: "header".to_owned(),
+                url: SafeText::from_trusted("http://target.test/"),
+                evidence: hostile.clone(),
+            }],
+            cpe: Some("cpe:2.3:a:php:php:7.4.3:*:*:*:*:*:*:*".to_owned()),
+            lifecycle: Some(Lifecycle {
+                cycle: SafeText::from_trusted("7.4"),
+                end_of_life: true,
+                end_of_life_date: Some(SafeText::from_trusted("2022-11-28")),
+                latest_in_cycle: Some(SafeText::from_trusted("7.4.33")),
+                behind_latest: true,
+            }),
+            vulnerability_note: SafeText::from_trusted("note"),
+            findings: vec![finding],
+        };
+        let host = HostReport {
+            origin: SafeText::from_trusted("http://target.test/"),
+            host: SafeText::from_trusted("target.test"),
+            addresses: vec!["192.0.2.10".to_owned()],
+            status: 200,
+            final_url: SafeText::from_trusted("http://target.test/"),
+            title: Some(hostile.clone()),
+            server_banner: Some(hostile.clone()),
+            redirect_note: None,
+            content: vec![ContentRecord {
+                url: SafeText::from_trusted("http://target.test/admin/"),
+                status: 200,
+                kind: ContentKind::Directory,
+                length: 10,
+                content_type: SafeText::from_trusted("text/html"),
+                title: Some(hostile.clone()),
+                redirect: None,
+                sources: vec![ContentSource::Wordlist],
+                reason: SafeText::from_trusted("structure differs"),
+                truncated: false,
+            }],
+            technologies: vec![technology],
+            exposures: vec![ExposureFinding {
+                check: "git-head".to_owned(),
+                title: "Git repository exposed".to_owned(),
+                severity: Severity::High,
+                url: SafeText::from_trusted("http://target.test/.git/HEAD"),
+                status: 200,
+                evidence: hostile.clone(),
+            }],
+            javascript: JavaScriptSummary {
+                files_analyzed: 1,
+                endpoints: vec![SafeText::from_trusted("/api/v1/users")],
+                source_maps: Vec::new(),
+                secrets: Vec::new(),
+            },
+            posture: vec![PostureFinding {
+                check: "csp-missing".to_owned(),
+                title: "Content-Security-Policy is missing".to_owned(),
+                severity: Severity::Low,
+                url: SafeText::from_trusted("http://target.test/"),
+                evidence: hostile.clone(),
+            }],
+            tls: Some(TlsSummary {
+                subject: Some(hostile.clone()),
+                issuer: Some(SafeText::from_trusted("Example CA")),
+                names: vec![SafeText::from_trusted("target.test")],
+                not_before: Some("2026-01-01T00:00:00Z".to_owned()),
+                not_after: Some("2027-01-01T00:00:00Z".to_owned()),
+                days_remaining: Some(20),
+            }),
+            favicon_hash: Some(-1_417_047_721),
+            stats: HostStats::default(),
+            notes: Vec::new(),
+        };
+        let mut report = ScanReport {
+            schema_version: SCHEMA_VERSION,
+            tool: ToolInfo {
+                name: "Findjector".to_owned(),
+                version: "0.0.0".to_owned(),
+            },
+            target: SafeText::from_trusted("target.test"),
+            started_at: "2026-01-01T00:00:00Z".to_owned(),
+            finished_at: "2026-01-01T00:01:00Z".to_owned(),
+            duration_seconds: 60,
+            interrupted: false,
+            settings: SettingsSummary::default(),
+            intel_sources: Vec::new(),
+            subdomains: SubdomainSection {
+                wildcard: None,
+                records: Vec::new(),
+                takeovers: vec![TakeoverFinding {
+                    subdomain: SafeText::from_trusted("old.target.test"),
+                    cname: SafeText::from_trusted("old.azurewebsites.net"),
+                    service: SafeText::from_trusted("Microsoft Azure"),
+                    status: TakeoverStatus::Likely,
+                    evidence: vec![hostile],
+                    statement: "candidate".to_owned(),
+                }],
+            },
+            hosts: vec![host],
+            notes: vec![Note::warning("scan", hostile_text())],
+            summary: Summary::default(),
+        };
+        report.summary = super::compute_summary(&report);
+        report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worst_level_follows_kev_cvss_and_finding_severity() {
+        let mut report = fixtures::report();
+        assert_eq!(worst_level(&report), Some(FailLevel::Critical));
+        for host in &mut report.hosts {
+            for technology in &mut host.technologies {
+                for finding in &mut technology.findings {
+                    finding.known_exploited = None;
+                    if let Some(cvss) = finding.cvss.as_mut() {
+                        cvss.score = 5.0;
+                    }
+                }
+            }
+            host.exposures.clear();
+            host.javascript.secrets.clear();
+        }
+        report.subdomains.takeovers.clear();
+        assert_eq!(worst_level(&report), Some(FailLevel::Medium));
+        for host in &mut report.hosts {
+            host.technologies.clear();
+        }
+        assert_eq!(worst_level(&report), Some(FailLevel::Low));
+        for host in &mut report.hosts {
+            host.posture.clear();
+        }
+        assert_eq!(worst_level(&report), None);
+    }
+
+    #[test]
+    fn summary_counts_findings_and_separates_edge_services() {
+        let report = fixtures::report();
+        assert_eq!(report.summary.potential_cves, 1);
+        assert_eq!(report.summary.known_exploited_cves, 1);
+        assert_eq!(report.summary.cves_with_public_exploit, 1);
+        assert_eq!(report.summary.end_of_life_products, 1);
+        assert_eq!(report.summary.exposures, 1);
+        assert_eq!(report.summary.takeover_candidates, 1);
+    }
+
+    #[test]
+    fn every_text_field_is_cleaned_when_a_report_is_read_back() {
+        let report = fixtures::report();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&to_json(&report).unwrap()).unwrap();
+        fn poison(value: &mut serde_json::Value, key: &str) {
+            const ENUMS: [&str; 6] = [
+                "kind",
+                "level",
+                "confidence",
+                "severity",
+                "status",
+                "sources",
+            ];
+            match value {
+                serde_json::Value::String(text) if !ENUMS.contains(&key) => {
+                    text.push_str("\u{1b}]8;;http://evil/\u{07}x\u{1b}[2J\u{202e}");
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter_mut().for_each(|item| poison(item, key));
+                }
+                serde_json::Value::Object(map) => {
+                    map.iter_mut().for_each(|(name, item)| poison(item, name));
+                }
+                _ => {}
+            }
+        }
+        poison(&mut value, "");
+        let parsed: ScanReport = serde_json::from_value(value).unwrap();
+        let text = to_json(&parsed).unwrap();
+        assert!(!text.contains("\\u001b"), "{text}");
+        assert!(!text.contains('\u{202e}'));
+        for rendered in [
+            markdown::render(&parsed),
+            html::render(&parsed),
+            diff::render_markdown(&diff::compare(&parsed, &report)),
+        ] {
+            assert!(!rendered.contains('\u{1b}'));
+            assert!(!rendered.contains('\u{202e}'));
+        }
+    }
+
+    #[test]
+    fn json_round_trips_and_resanitises() {
+        let report = fixtures::report();
+        let text = to_json(&report).unwrap();
+        assert!(!text.contains('\u{1b}'));
+        let parsed: ScanReport = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.hosts.len(), 1);
+        let hostile = text.replace("CVE-2024-4577", "CVE-2024-4577\\u001b[31m");
+        let reparsed: ScanReport = serde_json::from_str(&hostile).unwrap();
+        let cve = &reparsed.hosts[0].technologies[0].findings[0].cve;
+        assert!(!cve.as_str().contains('\u{1b}'));
+    }
+}

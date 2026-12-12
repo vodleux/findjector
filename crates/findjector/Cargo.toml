@@ -1,0 +1,39 @@
+[package]
+name = "findjector"
+description = "Discovers subdomains, content, and versions; maps findings to CVE, KEV, EPSS, and end-of-life data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "findjector"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+csv = "1.4"
+fastrand = "2.5"
+flate2 = "1.1"
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
+lol_html = "3.0"
+psl = "2.1.276"
+regex = "1.13"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
+url = "2.5"
+
+[dev-dependencies]
+hostile-target = { path = "../hostile-target", version = "0.1.0" }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros"] }

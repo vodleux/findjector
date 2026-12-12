@@ -1,0 +1,634 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use url::Url;
+
+use crate::cancel::Cancel;
+use crate::config::{Secret, Settings};
+use crate::fingerprint::rules::RuleSet;
+use crate::intel::cache::{self, CacheStore};
+use crate::intel::cpe;
+use crate::intel::eol::EolResponse;
+use crate::intel::epss;
+use crate::intel::exploitdb;
+use crate::intel::kev::KevCatalog;
+use crate::intel::nvd::{NvdResponse, is_valid_cve_id};
+use crate::intel::osv::{self, OsvResponse};
+use crate::messages;
+use crate::net::dns::DnsResolver;
+use crate::net::{ClientProfile, HttpClient, NetError};
+use crate::scope::{AddressPolicy, Scope};
+
+const NVD_PAGE: usize = 2000;
+const NVD_MAX_PAGES: usize = 20;
+const NVD_PAUSE_WITHOUT_KEY: Duration = Duration::from_millis(6_500);
+const NVD_PAUSE_WITH_KEY: Duration = Duration::from_millis(700);
+const NVD_BACKOFF: Duration = Duration::from_secs(35);
+const NVD_RETRIES: usize = 2;
+const OSV_MAX_PAGES: usize = 10;
+const OSV_PAUSE: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    Kev,
+    Epss,
+    ExploitDb,
+    Eol,
+    Nvd,
+    Osv,
+}
+
+impl Source {
+    pub const ALL: [Self; 6] = [
+        Self::Kev,
+        Self::Epss,
+        Self::ExploitDb,
+        Self::Eol,
+        Self::Nvd,
+        Self::Osv,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Kev => "kev",
+            Self::Epss => "epss",
+            Self::ExploitDb => "exploitdb",
+            Self::Eol => "eol",
+            Self::Nvd => "nvd",
+            Self::Osv => "osv",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|source| source.name().eq_ignore_ascii_case(text.trim()))
+    }
+}
+
+pub struct UpdateOptions {
+    pub force: bool,
+    pub sources: BTreeSet<Source>,
+    pub nvd_products: Vec<(String, String)>,
+    pub osv_packages: Vec<(String, String)>,
+    pub eol_slugs: Vec<String>,
+}
+
+impl UpdateOptions {
+    pub fn everything(rules: &RuleSet, force: bool) -> Self {
+        Self {
+            force,
+            sources: Source::ALL.into_iter().collect(),
+            nvd_products: catalog_cpes(rules),
+            osv_packages: catalog_osv(rules),
+            eol_slugs: catalog_eol_slugs(rules),
+        }
+    }
+}
+
+pub struct UpdateReport {
+    pub messages: Vec<String>,
+    pub failures: usize,
+}
+
+pub fn catalog_cpes(rules: &RuleSet) -> Vec<(String, String)> {
+    let mut seen = BTreeSet::new();
+    rules
+        .products
+        .iter()
+        .flat_map(|product| product.cpes.iter().cloned())
+        .filter(|pair| seen.insert(pair.clone()))
+        .collect()
+}
+
+pub fn catalog_osv(rules: &RuleSet) -> Vec<(String, String)> {
+    let mut seen = BTreeSet::new();
+    rules
+        .products
+        .iter()
+        .flat_map(|product| product.osv.iter().cloned())
+        .filter(|pair| seen.insert(pair.clone()))
+        .collect()
+}
+
+pub fn catalog_eol_slugs(rules: &RuleSet) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    rules
+        .products
+        .iter()
+        .filter_map(|product| product.eol.clone())
+        .filter(|slug| seen.insert(slug.clone()))
+        .collect()
+}
+
+pub fn source_client(settings: &Settings) -> Result<HttpClient, NetError> {
+    let scope = Scope::for_endpoints(&settings.sources.all());
+    let policy = AddressPolicy::new(settings.sources.allow_local);
+    let resolver = Arc::new(
+        DnsResolver::new(settings.resolver).map_err(|error| NetError::Setup(error.to_string()))?,
+    );
+    HttpClient::new(
+        ClientProfile {
+            scope,
+            policy,
+            limits: settings.source_limits.clone(),
+            throttle: settings.throttle.clone(),
+            user_agent: settings.user_agent.clone(),
+            insecure_tls: false,
+            require_https: !settings.sources.allow_local,
+            allow_post: true,
+        },
+        resolver,
+    )
+}
+
+async fn fetch(client: &HttpClient, url: &Url) -> Result<Vec<u8>, NetError> {
+    let trail = client.get_following(url).await?;
+    if let Some(stop) = trail.stopped {
+        return Err(NetError::Protocol(messages::source_redirect_stopped(
+            &format!("{stop:?}"),
+        )));
+    }
+    if trail.response.truncated {
+        return Err(NetError::Protocol(
+            messages::SOURCE_RESPONSE_TOO_LARGE.to_owned(),
+        ));
+    }
+    if trail.response.status != 200 {
+        return Err(NetError::Protocol(messages::source_http_status(
+            trail.response.status,
+        )));
+    }
+    Ok(trail.response.body)
+}
+
+fn parse_error(error: &impl std::fmt::Display) -> NetError {
+    NetError::Protocol(error.to_string())
+}
+
+fn io_error(error: &std::io::Error) -> NetError {
+    NetError::Setup(error.to_string())
+}
+
+async fn update_kev(
+    client: &HttpClient,
+    settings: &Settings,
+    store: &mut CacheStore,
+) -> Result<usize, NetError> {
+    let bytes = fetch(client, &settings.sources.kev).await?;
+    let catalog: KevCatalog =
+        serde_json::from_slice(&bytes).map_err(|error| parse_error(&error))?;
+    let count = catalog
+        .vulnerabilities
+        .iter()
+        .filter(|entry| is_valid_cve_id(&entry.cve_id))
+        .count();
+    if count == 0 {
+        return Err(NetError::Protocol(messages::SOURCE_EMPTY.to_owned()));
+    }
+    store
+        .write_file("kev", "catalog.json", &bytes)
+        .map_err(|error| io_error(&error))?;
+    store
+        .record_source("kev", count)
+        .map_err(|error| io_error(&error))?;
+    Ok(count)
+}
+
+async fn update_epss(
+    client: &HttpClient,
+    settings: &Settings,
+    store: &mut CacheStore,
+) -> Result<usize, NetError> {
+    let bytes = fetch(client, &settings.sources.epss).await?;
+    let table = epss::load_gz(&bytes).map_err(|error| parse_error(&error))?;
+    let count = table.scores.len();
+    if count == 0 {
+        return Err(NetError::Protocol(messages::SOURCE_EMPTY.to_owned()));
+    }
+    store
+        .write_file("epss", "scores.csv.gz", &bytes)
+        .map_err(|error| io_error(&error))?;
+    store
+        .record_source("epss", count)
+        .map_err(|error| io_error(&error))?;
+    Ok(count)
+}
+
+async fn update_exploitdb(
+    client: &HttpClient,
+    settings: &Settings,
+    store: &mut CacheStore,
+) -> Result<usize, NetError> {
+    let bytes = fetch(client, &settings.sources.exploitdb).await?;
+    let index = exploitdb::load_csv(&bytes).map_err(NetError::Protocol)?;
+    let count = index.by_cve.len();
+    if count == 0 {
+        return Err(NetError::Protocol(messages::SOURCE_EMPTY.to_owned()));
+    }
+    store
+        .write_file("exploitdb", "files_exploits.csv", &bytes)
+        .map_err(|error| io_error(&error))?;
+    store
+        .record_source("exploitdb", count)
+        .map_err(|error| io_error(&error))?;
+    Ok(count)
+}
+
+pub async fn update_eol_slug(
+    client: &HttpClient,
+    settings: &Settings,
+    store: &CacheStore,
+    slug: &str,
+) -> Result<usize, NetError> {
+    let url = settings
+        .sources
+        .eol
+        .join(slug)
+        .map_err(|error| NetError::Setup(error.to_string()))?;
+    let bytes = fetch(client, &url).await?;
+    let parsed: EolResponse =
+        serde_json::from_slice(&bytes).map_err(|error| parse_error(&error))?;
+    store
+        .write_file("eol", &cache::eol_file_name(slug), &bytes)
+        .map_err(|error| io_error(&error))?;
+    Ok(parsed.result.releases.len())
+}
+
+fn nvd_page_url(base: &Url, vendor: &str, product: &str, start: usize) -> Url {
+    let mut url = base.clone();
+    url.query_pairs_mut()
+        .clear()
+        .append_pair(
+            "virtualMatchString",
+            &cpe::product_match_string(vendor, product),
+        )
+        .append_pair("resultsPerPage", &NVD_PAGE.to_string())
+        .append_pair("startIndex", &start.to_string());
+    url
+}
+
+async fn nvd_page(
+    client: &HttpClient,
+    url: &Url,
+    api_key: Option<&Secret>,
+) -> Result<NvdResponse, NetError> {
+    let mut attempt = 0_usize;
+    loop {
+        let response = match api_key {
+            Some(key) => {
+                client
+                    .get_with_headers(url, &[("apiKey", key.expose())])
+                    .await?
+            }
+            None => client.get(url).await?,
+        };
+        match response.status {
+            200 => {
+                if response.truncated {
+                    return Err(NetError::Protocol(
+                        messages::SOURCE_RESPONSE_TOO_LARGE.to_owned(),
+                    ));
+                }
+                return serde_json::from_slice(&response.body).map_err(|error| parse_error(&error));
+            }
+            403 | 429 | 503 if attempt < NVD_RETRIES => {
+                attempt = attempt.saturating_add(1);
+                client.pause(NVD_BACKOFF).await?;
+            }
+            status => return Err(NetError::Protocol(messages::source_http_status(status))),
+        }
+    }
+}
+
+pub async fn update_nvd_product(
+    client: &HttpClient,
+    settings: &Settings,
+    store: &CacheStore,
+    vendor: &str,
+    product: &str,
+) -> Result<usize, NetError> {
+    let pause = if settings.nvd_api_key.is_some() {
+        NVD_PAUSE_WITH_KEY
+    } else {
+        NVD_PAUSE_WITHOUT_KEY
+    };
+    let mut collected = Vec::new();
+    let mut start = 0_usize;
+    let mut expected = 0_usize;
+    for _ in 0..NVD_MAX_PAGES {
+        let url = nvd_page_url(&settings.sources.nvd, vendor, product, start);
+        let page = nvd_page(client, &url, settings.nvd_api_key.as_ref()).await?;
+        let received = page.vulnerabilities.len();
+        expected = page.total_results;
+        collected.extend(page.vulnerabilities);
+        start = start.saturating_add(received);
+        client.pause(pause).await?;
+        if received == 0 || start >= expected {
+            break;
+        }
+    }
+    if start < expected {
+        return Err(NetError::Protocol(messages::nvd_incomplete(
+            start, expected,
+        )));
+    }
+    let count = collected.len();
+    let payload = NvdResponse {
+        vulnerabilities: collected,
+        total_results: count,
+    };
+    let bytes = serde_json::to_vec(&payload).map_err(|error| parse_error(&error))?;
+    store
+        .write_file("nvd", &cache::nvd_file_name(vendor, product), &bytes)
+        .map_err(|error| io_error(&error))?;
+    Ok(count)
+}
+
+pub async fn update_osv_package(
+    client: &HttpClient,
+    settings: &Settings,
+    store: &CacheStore,
+    ecosystem: &str,
+    package: &str,
+) -> Result<usize, NetError> {
+    let mut collected = Vec::new();
+    let mut token: Option<String> = None;
+    let mut complete = false;
+    for _ in 0..OSV_MAX_PAGES {
+        let body = osv::query_body(ecosystem, package, token.as_deref());
+        let response = client.post_json(&settings.sources.osv, body).await?;
+        if response.status != 200 {
+            return Err(NetError::Protocol(messages::source_http_status(
+                response.status,
+            )));
+        }
+        if response.truncated {
+            return Err(NetError::Protocol(
+                messages::SOURCE_RESPONSE_TOO_LARGE.to_owned(),
+            ));
+        }
+        let page: OsvResponse =
+            serde_json::from_slice(&response.body).map_err(|error| parse_error(&error))?;
+        collected.extend(page.vulns);
+        match page
+            .next_page_token
+            .filter(|next| !next.is_empty() && next.len() <= 512)
+        {
+            Some(next) => token = Some(next),
+            None => {
+                complete = true;
+                break;
+            }
+        }
+        client.pause(OSV_PAUSE).await?;
+    }
+    if !complete {
+        return Err(NetError::Protocol(messages::osv_incomplete(OSV_MAX_PAGES)));
+    }
+    let count = collected.len();
+    let payload = OsvResponse {
+        vulns: collected,
+        next_page_token: None,
+    };
+    let bytes = serde_json::to_vec(&payload).map_err(|error| parse_error(&error))?;
+    store
+        .write_file("osv", &cache::osv_file_name(ecosystem, package), &bytes)
+        .map_err(|error| io_error(&error))?;
+    Ok(count)
+}
+
+pub async fn run_update(
+    settings: &Settings,
+    options: &UpdateOptions,
+    progress: &(dyn Fn(&str) + Sync),
+) -> Result<UpdateReport, NetError> {
+    let mut store =
+        CacheStore::open(settings.cache_dir.clone()).map_err(|error| io_error(&error))?;
+    let client = source_client(settings)?;
+    let mut lines = Vec::new();
+    let mut failures = 0_usize;
+    let mut report = |line: String, failed: bool, lines: &mut Vec<String>| {
+        progress(&line);
+        if failed {
+            failures = failures.saturating_add(1);
+        }
+        lines.push(line);
+    };
+    for source in &options.sources {
+        let name = source.name();
+        let stale_after = cache::stale_threshold(name);
+        let fresh = !store.snapshot(name, stale_after).stale;
+        match source {
+            Source::Kev | Source::Epss | Source::ExploitDb => {
+                if fresh && !options.force {
+                    report(messages::update_source_fresh(name), false, &mut lines);
+                    continue;
+                }
+                let result = match source {
+                    Source::Kev => update_kev(&client, settings, &mut store).await,
+                    Source::Epss => update_epss(&client, settings, &mut store).await,
+                    _ => update_exploitdb(&client, settings, &mut store).await,
+                };
+                match result {
+                    Ok(count) => report(messages::update_source_ok(name, count), false, &mut lines),
+                    Err(error) => report(
+                        messages::update_source_failed(name, &error.to_string()),
+                        true,
+                        &mut lines,
+                    ),
+                }
+            }
+            Source::Eol => {
+                let mut total = 0_usize;
+                for slug in &options.eol_slugs {
+                    if !options.force && store.is_fresh("eol", &cache::eol_file_name(slug)) {
+                        continue;
+                    }
+                    match update_eol_slug(&client, settings, &store, slug).await {
+                        Ok(count) => total = total.saturating_add(count),
+                        Err(error) => report(
+                            messages::update_source_failed(
+                                &format!("eol/{slug}"),
+                                &error.to_string(),
+                            ),
+                            true,
+                            &mut lines,
+                        ),
+                    }
+                }
+                let files = store.file_count("eol");
+                store
+                    .record_source("eol", files)
+                    .map_err(|error| io_error(&error))?;
+                report(messages::update_source_ok("eol", total), false, &mut lines);
+            }
+            Source::Nvd => {
+                let mut total = 0_usize;
+                let count = options.nvd_products.len();
+                for (position, (vendor, product)) in options.nvd_products.iter().enumerate() {
+                    let file = cache::nvd_file_name(vendor, product);
+                    if !options.force && store.is_fresh("nvd", &file) {
+                        continue;
+                    }
+                    progress(&messages::update_nvd_progress(
+                        position.saturating_add(1),
+                        count,
+                        vendor,
+                        product,
+                    ));
+                    match update_nvd_product(&client, settings, &store, vendor, product).await {
+                        Ok(found) => total = total.saturating_add(found),
+                        Err(error) => report(
+                            messages::update_source_failed(
+                                &format!("nvd/{vendor}:{product}"),
+                                &error.to_string(),
+                            ),
+                            true,
+                            &mut lines,
+                        ),
+                    }
+                }
+                let files = store.file_count("nvd");
+                store
+                    .record_source("nvd", files)
+                    .map_err(|error| io_error(&error))?;
+                report(messages::update_source_ok("nvd", total), false, &mut lines);
+            }
+            Source::Osv => {
+                let mut total = 0_usize;
+                for (ecosystem, package) in &options.osv_packages {
+                    let file = cache::osv_file_name(ecosystem, package);
+                    if !options.force && store.is_fresh("osv", &file) {
+                        continue;
+                    }
+                    match update_osv_package(&client, settings, &store, ecosystem, package).await {
+                        Ok(found) => total = total.saturating_add(found),
+                        Err(error) => report(
+                            messages::update_source_failed(
+                                &format!("osv/{ecosystem}:{package}"),
+                                &error.to_string(),
+                            ),
+                            true,
+                            &mut lines,
+                        ),
+                    }
+                }
+                let files = store.file_count("osv");
+                store
+                    .record_source("osv", files)
+                    .map_err(|error| io_error(&error))?;
+                report(messages::update_source_ok("osv", total), false, &mut lines);
+            }
+        }
+    }
+    Ok(UpdateReport {
+        messages: lines,
+        failures,
+    })
+}
+
+pub async fn fetch_missing(
+    settings: &Settings,
+    store_root: &std::path::Path,
+    nvd_products: &[(String, String)],
+    osv_packages: &[(String, String)],
+    eol_slugs: &[String],
+    cancel: &Cancel,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if nvd_products.is_empty() && eol_slugs.is_empty() && osv_packages.is_empty() {
+        return notes;
+    }
+    let store = match CacheStore::open(store_root.to_path_buf()) {
+        Ok(store) => store,
+        Err(error) => {
+            notes.push(messages::intel_cache_unreadable(&error.to_string()));
+            return notes;
+        }
+    };
+    let client = match source_client(settings) {
+        Ok(client) => client.with_cancel(cancel.clone()),
+        Err(error) => {
+            notes.push(error.to_string());
+            return notes;
+        }
+    };
+    for slug in eol_slugs {
+        if cancel.is_cancelled() {
+            return notes;
+        }
+        if let Err(error) = update_eol_slug(&client, settings, &store, slug).await {
+            notes.push(messages::update_source_failed(
+                &format!("eol/{slug}"),
+                &error.to_string(),
+            ));
+        }
+    }
+    for (vendor, product) in nvd_products {
+        if cancel.is_cancelled() {
+            return notes;
+        }
+        match update_nvd_product(&client, settings, &store, vendor, product).await {
+            Ok(_) => notes.push(messages::nvd_fetched_on_demand(vendor, product)),
+            Err(error) => notes.push(messages::update_source_failed(
+                &format!("nvd/{vendor}:{product}"),
+                &error.to_string(),
+            )),
+        }
+    }
+    for (ecosystem, package) in osv_packages {
+        if cancel.is_cancelled() {
+            return notes;
+        }
+        match update_osv_package(&client, settings, &store, ecosystem, package).await {
+            Ok(_) => notes.push(messages::osv_fetched_on_demand(ecosystem, package)),
+            Err(error) => notes.push(messages::update_source_failed(
+                &format!("osv/{ecosystem}:{package}"),
+                &error.to_string(),
+            )),
+        }
+    }
+    notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fingerprint::rules;
+
+    #[test]
+    fn nvd_query_escapes_cpe_characters() {
+        let base = Url::parse("https://services.nvd.nist.gov/rest/json/cves/2.0").unwrap();
+        let url = nvd_page_url(&base, "joomla", "joomla!", 2000);
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        assert!(pairs.contains(&(
+            "virtualMatchString".to_owned(),
+            "cpe:2.3:a:joomla:joomla\\!".to_owned()
+        )));
+        assert!(pairs.contains(&("startIndex".to_owned(), "2000".to_owned())));
+    }
+
+    #[test]
+    fn catalog_lists_are_deduplicated() {
+        let rules = rules::builtin().unwrap();
+        let cpes = catalog_cpes(&rules);
+        let unique: BTreeSet<_> = cpes.iter().collect();
+        assert_eq!(unique.len(), cpes.len());
+        assert!(cpes.contains(&("php".to_owned(), "php".to_owned())));
+        assert!(catalog_eol_slugs(&rules).contains(&"php".to_owned()));
+    }
+
+    #[test]
+    fn source_names_round_trip() {
+        for source in Source::ALL {
+            assert_eq!(Source::parse(source.name()), Some(source));
+        }
+        assert_eq!(Source::parse("NVD"), Some(Source::Nvd));
+        assert!(Source::parse("other").is_none());
+    }
+}

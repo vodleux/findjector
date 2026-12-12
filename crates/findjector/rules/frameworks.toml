@@ -1,0 +1,215 @@
+[[product]]
+id = "laravel"
+name = "Laravel"
+category = "framework"
+cpe = ["laravel:framework"]
+osv = ["Packagist:laravel/framework"]
+eol = "laravel"
+
+[[rule]]
+product = "laravel"
+kind = "cookie"
+pattern = '^laravel_session$'
+
+[[product]]
+id = "django"
+name = "Django"
+category = "framework"
+cpe = ["djangoproject:django"]
+osv = ["PyPI:django"]
+eol = "django"
+
+[[rule]]
+product = "django"
+kind = "body"
+pattern = 'name="csrfmiddlewaretoken"'
+
+[[rule]]
+product = "django"
+kind = "cookie"
+pattern = '^csrftoken$'
+
+[[product]]
+id = "rails"
+name = "Ruby on Rails"
+category = "framework"
+cpe = ["rubyonrails:rails"]
+osv = ["RubyGems:rails"]
+eol = "rails"
+
+[[rule]]
+product = "rails"
+kind = "body"
+pattern = '<meta name="csrf-param" content="authenticity_token"'
+
+[[rule]]
+product = "rails"
+kind = "header"
+key = "x-powered-by"
+pattern = '(?i)Phusion Passenger'
+
+[[product]]
+id = "express"
+name = "Express"
+category = "framework"
+cpe = ["openjsf:express", "expressjs:express"]
+osv = ["npm:express"]
+
+[[rule]]
+product = "express"
+kind = "header"
+key = "x-powered-by"
+pattern = '^Express$'
+
+[[product]]
+id = "nextjs"
+name = "Next.js"
+category = "framework"
+cpe = ["vercel:next.js"]
+osv = ["npm:next"]
+eol = "nextjs"
+
+[[rule]]
+product = "nextjs"
+kind = "header"
+key = "x-powered-by"
+pattern = '^Next\.js(?:\s+(\d+\.\d+\.\d+))?'
+version = 1
+
+[[rule]]
+product = "nextjs"
+kind = "header"
+key = "x-nextjs-cache"
+pattern = '.'
+
+[[rule]]
+product = "nextjs"
+kind = "body"
+pattern = '/_next/static/'
+
+[[product]]
+id = "nuxt"
+name = "Nuxt"
+category = "framework"
+cpe = ["nuxt:nuxt", "nuxtjs:nuxt.js"]
+osv = ["npm:nuxt"]
+
+[[rule]]
+product = "nuxt"
+kind = "body"
+pattern = '(?:/_nuxt/|window\.__NUXT__)'
+
+[[product]]
+id = "aspnet"
+name = "ASP.NET"
+category = "framework"
+version_note = "X-AspNet-Version reports the CLR version: 4.0.30319 covers every .NET Framework release from 4.0 to 4.8.1 and 2.0.50727 covers 2.0 to 3.5, so CVEs are not matched by this number"
+
+[[rule]]
+product = "aspnet"
+kind = "header"
+key = "x-powered-by"
+pattern = '(?i)^ASP\.NET$'
+
+[[rule]]
+product = "aspnet"
+kind = "header"
+key = "x-aspnet-version"
+pattern = '^(\d+\.\d+\.\d+)$'
+version = 1
+
+[[rule]]
+product = "aspnet"
+kind = "cookie"
+pattern = '^ASP\.NET_SessionId$'
+
+[[rule]]
+product = "aspnet"
+kind = "body"
+pattern = 'name="__VIEWSTATE"'
+
+[[product]]
+id = "aspnet_mvc"
+name = "ASP.NET MVC"
+category = "framework"
+cpe = ["microsoft:asp.net_model_view_controller"]
+exact_components = 2
+
+[[rule]]
+product = "aspnet_mvc"
+kind = "header"
+key = "x-aspnetmvc-version"
+pattern = '^(\d+\.\d+)$'
+version = 1
+
+[[product]]
+id = "codeigniter"
+name = "CodeIgniter"
+category = "framework"
+cpe = ["codeigniter:codeigniter"]
+
+[[rule]]
+product = "codeigniter"
+kind = "cookie"
+pattern = '^ci_session$'
+
+[[product]]
+id = "symfony"
+name = "Symfony"
+category = "framework"
+cpe = ["sensiolabs:symfony"]
+osv = ["Packagist:symfony/symfony"]
+
+[[rule]]
+product = "symfony"
+kind = "header"
+key = "x-debug-token-link"
+pattern = '/_profiler/'
+
+[[product]]
+id = "gatsby"
+name = "Gatsby"
+category = "static_site_generator"
+cpe = ["gatsbyjs:gatsby"]
+osv = ["npm:gatsby"]
+
+[[rule]]
+product = "gatsby"
+kind = "meta"
+pattern = '(?i)^Gatsby(?:\s+(\d+\.\d+\.\d+))?'
+version = 1
+
+[[product]]
+id = "hugo"
+name = "Hugo"
+category = "static_site_generator"
+cpe = ["gohugo:hugo"]
+
+[[rule]]
+product = "hugo"
+kind = "meta"
+pattern = '(?i)^Hugo(?:\s+(\d+\.\d+\.\d+))?'
+version = 1
+
+[[product]]
+id = "jekyll"
+name = "Jekyll"
+category = "static_site_generator"
+
+[[rule]]
+product = "jekyll"
+kind = "meta"
+pattern = '(?i)^Jekyll(?:\s+v(\d+\.\d+\.\d+))?'
+version = 1
+
+[[product]]
+id = "docusaurus"
+name = "Docusaurus"
+category = "static_site_generator"
+osv = ["npm:@docusaurus/core"]
+
+[[rule]]
+product = "docusaurus"
+kind = "meta"
+pattern = '(?i)^Docusaurus(?:\s+v(\d+\.\d+\.\d+))?'
+version = 1

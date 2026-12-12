@@ -1,0 +1,40 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+First release of the Rust rewrite, dual-licensed under MIT or Apache-2.0.
+
+### Discovery
+- Subdomains from crt.sh, CertSpotter, the Wayback Machine, DNS records (NS, MX, SOA, SPF, DMARC, SRV) and CNAME chains, plus wordlist brute force, permutations of confirmed names and brute force under confirmed sub-zones, with wildcard detection per zone.
+- Iterative discovery: host names referenced by scanned pages, scripts, headers, redirects and TLS certificates are resolved and scanned in further rounds.
+- Live origin probing over HTTPS and HTTP with in-scope redirect tracking.
+- One content engine for crawling (including commented-out links and `Link`, `Content-Location` and `Refresh` headers), `robots.txt`, sitemaps, archived URLs, JavaScript endpoints and wordlist brute force, with per-directory soft-404 calibration, drift recalibration and crawler-trap limits.
+
+### Analysis
+- Rule-based fingerprinting for 109 products, including CDNs and WAFs, with version reconciliation and confidence levels; banners that list several components (web server, language, modules) report each one.
+- Targeted version probes and WordPress plugin and theme enumeration.
+- Exact-version CVE matching against NVD and OSV with CISA KEV, EPSS, Exploit-DB references and endoflife.date lifecycle data.
+- Passive posture checks: HSTS, Content-Security-Policy, framing, `nosniff`, CORS, cookie attributes, version disclosure, password forms over HTTP, TLS certificate expiry and names, favicon hash.
+- Content-verified exposure checks (repositories, environment files, backups, dumps, keys, diagnostics pages, directory listings).
+- Subdomain takeover candidates for dangling CNAMEs and unclaimed-resource pages.
+- JavaScript analysis: endpoints, published source maps and masked secrets.
+
+### Output and workflow
+- Terminal summary as tables: overview, subdomains with address, HTTP status, server and title, technologies with version, confidence, CVE count and lifecycle status, vulnerabilities, exposures, takeover candidates, security posture grouped across hosts, discovered paths per host and notable paths with how they were found. Tables fit the terminal width.
+- Live progress on interactive terminals: an animated status line per stage with elapsed time, hosts in progress, a progress bar and the number of requests sent, and a completed line for every stage and host. Plain log lines when standard error is not a terminal or `TERM=dumb`.
+- HTML report rendered like the terminal: monospace, black and white, the same box-drawn tables without row limits, colour only for status codes, severities and exploitation signals, and expandable per-host records drawn the same way.
+- JSON, Markdown, HTML, SARIF and CSV reports.
+- `findjector diff` to compare two scans, with `--fail-on-new` for CI.
+- `--fail-on`, `--profile`, `--targets-file` and `--jsonl` for automation.
+- Releases include a Homebrew formula and an AUR PKGBUILD with the release checksums.
+- `--resume` checkpoints.
+- External fingerprint rules with `--rules` and `findjector rules check`.
+- `findjector update` with per-source and per-product selection, and on-demand intel during scans.
+
+### Security
+- Strict scope, address policy with DNS-rebinding protection, response and decompression caps, sanitised output, owner-only file permissions.
+- Fuzz targets, a hostile test server and end-to-end acceptance tests.
+- Release workflow with checksums, build provenance and an SBOM attested to the release archives; every GitHub Action pinned to a commit SHA; Rust toolchains installed with `rustup` instead of a third-party action; release builds use a pinned Rust toolchain.
+- OpenSSF Scorecard runs on every push to `main` and weekly.
+- Linux release binaries are statically linked against musl, so they run on any distribution regardless of its glibc version.
+- Public suffix targets are refused unless `--allow-public-suffix` is given.
