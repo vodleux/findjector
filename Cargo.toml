@@ -9,7 +9,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 publish = false
-repository = "https://github.com/findjector/findjector"
+repository = "https://github.com/vodleux/findjector"
 homepage = "https://findjector.com"
 
 [workspace.lints.rust]

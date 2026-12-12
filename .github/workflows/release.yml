@@ -124,7 +124,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          notes="See CHANGELOG.md. Built with Rust ${RELEASE_TOOLCHAIN}. Verify downloads with: gh attestation verify <file> --repo ${GITHUB_REPOSITORY} --source-ref refs/tags/${GITHUB_REF_NAME} --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release.yml"
+          notes="See CHANGELOG.md. Built with Rust ${RELEASE_TOOLCHAIN}. Verify downloads with: gh attestation verify FILE --repo ${GITHUB_REPOSITORY} --source-ref refs/tags/${GITHUB_REF_NAME} --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release.yml"
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
