@@ -57,5 +57,5 @@ Security fixes go into the latest release only.
 Release archives come with SHA-256 checksums, a CycloneDX SBOM and Sigstore build provenance:
 
 ```sh
-gh attestation verify <archive> --repo vodleux/findjector
+gh attestation verify <archive> --repo findjector/findjector
 ```

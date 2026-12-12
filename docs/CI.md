@@ -53,10 +53,10 @@ jobs:
         run: |
           set -euo pipefail
           archive="findjector-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
-          gh release download "$VERSION" --repo vodleux/findjector --pattern "$archive"
-          gh attestation verify "$archive" --repo vodleux/findjector \
+          gh release download "$VERSION" --repo findjector/findjector --pattern "$archive"
+          gh attestation verify "$archive" --repo findjector/findjector \
             --source-ref "refs/tags/${VERSION}" \
-            --signer-workflow vodleux/findjector/.github/workflows/release.yml
+            --signer-workflow findjector/findjector/.github/workflows/release.yml
           tar -xzf "$archive"
           sudo install -m 0755 "${archive%.tar.gz}/findjector" /usr/local/bin/findjector
       - run: findjector update

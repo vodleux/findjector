@@ -28,9 +28,9 @@ Every release ships static Linux binaries (x86_64 and aarch64, musl) and macOS b
 
 ```sh
 gh attestation verify findjector-v0.1.0-x86_64-unknown-linux-musl.tar.gz \
-  --repo vodleux/findjector \
+  --repo findjector/findjector \
   --source-ref refs/tags/v0.1.0 \
-  --signer-workflow vodleux/findjector/.github/workflows/release.yml
+  --signer-workflow findjector/findjector/.github/workflows/release.yml
 ```
 
 Each release also carries `findjector.rb` (a Homebrew formula) and `PKGBUILD` (for an AUR `findjector-bin` package) with the release checksums already filled in.
@@ -38,7 +38,7 @@ Each release also carries `findjector.rb` (a Homebrew formula) and `PKGBUILD` (f
 ### From source
 
 ```sh
-git clone https://github.com/vodleux/findjector
+git clone https://github.com/findjector/findjector
 cd findjector
 ./install.sh
 ```
