@@ -67,6 +67,15 @@ impl Scheme {
             Self::Http => HTTP_PORT,
         }
     }
+
+    pub fn origin(self, host: &str, port: u16) -> Option<Url> {
+        Url::parse(&format!("{}://{}:{port}/", self.as_str(), bracketed(host))).ok()
+    }
+}
+
+pub fn bracketed(host: &str) -> String {
+    host.parse::<Ipv6Addr>()
+        .map_or_else(|_| host.to_owned(), |address| format!("[{address}]"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +146,10 @@ impl Target {
         }
     }
 
+    pub fn is_candidate_port(&self, port: u16) -> bool {
+        matches!(port, HTTP_PORT | HTTPS_PORT) || self.port == Some(port)
+    }
+
     pub fn candidate_origins(&self, host: &str) -> Vec<Url> {
         let mut pairs: Vec<(Scheme, u16)> = Vec::new();
         match (self.scheme, self.port) {
@@ -152,17 +165,8 @@ impl Target {
         pairs.push((Scheme::Http, HTTP_PORT));
 
         let mut origins: Vec<Url> = Vec::new();
-        let host = match host.parse::<Ipv6Addr>() {
-            Ok(address) => format!("[{address}]"),
-            Err(_) => host.to_owned(),
-        };
         for (scheme, port) in pairs {
-            let text = if port == scheme.default_port() {
-                format!("{}://{host}/", scheme.as_str())
-            } else {
-                format!("{}://{host}:{port}/", scheme.as_str())
-            };
-            if let Ok(origin) = Url::parse(&text)
+            if let Some(origin) = scheme.origin(host, port)
                 && !origins.contains(&origin)
             {
                 origins.push(origin);
@@ -220,6 +224,7 @@ enum HostRule {
 pub struct Scope {
     rule: HostRule,
     ports: BTreeSet<u16>,
+    endpoints: BTreeSet<(String, u16)>,
 }
 
 impl Scope {
@@ -232,7 +237,11 @@ impl Scope {
         if let Some(port) = target.effective_port() {
             ports.insert(port);
         }
-        Self { rule, ports }
+        Self {
+            rule,
+            ports,
+            endpoints: BTreeSet::new(),
+        }
     }
 
     pub fn for_endpoints(endpoints: &[Url]) -> Self {
@@ -249,7 +258,20 @@ impl Scope {
         Self {
             rule: HostRule::Allowlist(hosts),
             ports,
+            endpoints: BTreeSet::new(),
         }
+    }
+
+    #[must_use]
+    pub fn admitting(&self, endpoints: impl IntoIterator<Item = (String, u16)>) -> Self {
+        let mut wider = self.clone();
+        wider.endpoints.extend(
+            endpoints
+                .into_iter()
+                .filter(|(host, _)| self.contains_host(host))
+                .map(|(host, port)| (host.to_ascii_lowercase(), port)),
+        );
+        wider
     }
 
     pub fn root_domain(&self) -> Option<&str> {
@@ -273,6 +295,16 @@ impl Scope {
         }
     }
 
+    fn contains_endpoint(&self, host: &str, port: u16) -> bool {
+        !self.endpoints.is_empty()
+            && self.endpoints.contains(&(
+                host.trim_end_matches('.')
+                    .trim_matches(['[', ']'])
+                    .to_ascii_lowercase(),
+                port,
+            ))
+    }
+
     pub fn contains_url(&self, url: &Url) -> bool {
         if !matches!(url.scheme(), "http" | "https") {
             return false;
@@ -283,10 +315,10 @@ impl Scope {
         let Some(port) = url.port_or_known_default() else {
             return false;
         };
-        if !self.ports.contains(&port) {
-            return false;
-        }
-        url.host_str().is_some_and(|host| self.contains_host(host))
+        url.host_str().is_some_and(|host| {
+            self.contains_host(host)
+                && (self.ports.contains(&port) || self.contains_endpoint(host, port))
+        })
     }
 }
 

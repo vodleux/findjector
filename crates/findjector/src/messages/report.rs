@@ -167,5 +167,5 @@ pub fn report_paths_count(count: usize) -> String {
 }
 
 pub fn report_ruled_out(distribution: &str, cve: &str, reason: &str) -> String {
-    format!("Ruled out by {distribution} records: {cve} ({reason})")
+    format!("Ruled out on {distribution}: {cve} ({reason})")
 }

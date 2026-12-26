@@ -12,7 +12,7 @@ use crate::intel::distro;
 use crate::intel::version::Version;
 use crate::markup::{HtmlFacts, LinkKind};
 use crate::messages;
-use crate::net::{HttpClient, HttpResponse};
+use crate::net::{Headers, HttpClient, HttpResponse};
 use crate::report::model::{Confidence, SignalRecord, Technology};
 use crate::sanitize::SafeText;
 
@@ -23,6 +23,7 @@ const EVIDENCE_CHARS: usize = 160;
 const MAX_SIGNALS_PER_PRODUCT: usize = 12;
 const MAX_PROBES_PER_HOST: usize = 24;
 const MAX_WORDPRESS_SLUGS: usize = 100;
+const EXIM_MARK: &str = " ESMTP Exim ";
 const SCRIPT_CATEGORY: &str = "javascript_";
 
 #[derive(Debug, Clone)]
@@ -110,9 +111,8 @@ fn without_reflections(text: &str, url: &Url) -> String {
     cleaned
 }
 
-fn cookie_names(response: &HttpResponse) -> Vec<String> {
-    response
-        .headers
+pub fn cookie_names(headers: &Headers) -> Vec<String> {
+    headers
         .all("set-cookie")
         .filter_map(|value| {
             value
@@ -121,6 +121,15 @@ fn cookie_names(response: &HttpResponse) -> Vec<String> {
         })
         .filter(|name| !name.is_empty() && name.len() <= 128)
         .collect()
+}
+
+fn with_dotted_patch_level(text: &str) -> String {
+    let Some((before, after)) = text.split_once(EXIM_MARK) else {
+        return text.to_owned();
+    };
+    let end = after.find(' ').unwrap_or(after.len());
+    let (version, rest) = after.split_at_checked(end).unwrap_or((after, ""));
+    format!("{before}{EXIM_MARK}{}{rest}", version.replace('_', "."))
 }
 
 fn capture_version(rule: &Rule, text: &str) -> (Option<String>, String) {
@@ -433,7 +442,7 @@ impl Collector {
                 self.record(rule, source, &response.url, &evidence, version, distro);
             }
         }
-        for cookie in cookie_names(response) {
+        for cookie in cookie_names(&response.headers) {
             let indices: Vec<(RuleKind, usize)> = matching_indices(&rules.cookie, &cookie)
                 .into_iter()
                 .map(|index| (RuleKind::Cookie, index))
@@ -506,6 +515,23 @@ impl Collector {
         });
     }
 
+    pub fn observe_greeting(&mut self, service: &str, text: &str, location: &Url) {
+        let rules = Arc::clone(&self.rules);
+        let text = &with_dotted_patch_level(text);
+        for rule in rules.greeting_rules(service) {
+            if !rule.regex.is_match(text) {
+                continue;
+            }
+            let (version, _) = capture_version(rule, text);
+            let distro = version
+                .as_deref()
+                .and_then(|version| distro::after_version(text, version))
+                .is_some_and(|rest| rules.distro.is_match(rest));
+            let source = format!("greeting:{service}");
+            self.record(rule, source, location, text, version, distro);
+        }
+    }
+
     pub fn finish(self) -> Vec<Technology> {
         let mut output = Vec::new();
         for (index, hits) in &self.hits {
@@ -549,7 +575,7 @@ fn rules_by_kind(rules: &RuleSet, kind: RuleKind, index: usize) -> Option<&Rule>
         RuleKind::Url => &rules.url,
         RuleKind::Meta => &rules.meta,
         RuleKind::Cookie => &rules.cookie,
-        RuleKind::Header => return None,
+        RuleKind::Header | RuleKind::Greeting => return None,
     };
     group.rules.get(index)
 }
@@ -632,7 +658,6 @@ pub async fn run_probes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::Headers;
     use std::time::Duration;
 
     fn rules() -> Arc<RuleSet> {
@@ -666,6 +691,153 @@ mod tests {
             .looks_like_html()
             .then(|| crate::markup::analyze(&response.body, 500));
         collector.observe(response, facts.as_ref());
+    }
+
+    #[test]
+    fn service_greetings_name_the_product_and_its_version() {
+        let rules = Arc::new(rules::load(&[]).unwrap());
+        let location = Url::parse("tcp://203.0.113.5:1").unwrap();
+        for (service, text, expected) in [
+            (
+                "ssh",
+                "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10",
+                "openssh 8.9p1",
+            ),
+            ("ssh", "SSH-2.0-OpenSSH_9.8", "openssh 9.8"),
+            ("ssh", "SSH-1.99-OpenSSH_3.9p1", "openssh 3.9p1"),
+            ("ssh", "SSH-2.0-OpenSSH_7.2 FreeBSD-20161230", "openssh 7.2"),
+            ("ssh", "SSH-2.0-OpenSSH_for_Windows_8.1", "openssh 8.1"),
+            ("ssh", "SSH-2.0-dropbear_2020.81", "dropbear 2020.81"),
+            ("ssh", "SSH-2.0-dropbear", "dropbear"),
+            ("ssh", "SSH-2.0-Cisco-1.25", ""),
+            ("ftp", "220 (vsFTPd 3.0.5)", "vsftpd 3.0.5"),
+            (
+                "ftp",
+                "220 ProFTPD 1.3.5e Server (Debian) [203.0.113.5]",
+                "proftpd 1.3.5e",
+            ),
+            ("ftp", "220 ProFTPD Server (lab) [203.0.113.5]", "proftpd"),
+            (
+                "ftp",
+                "220---------- Welcome to Pure-FTPd [privsep] [TLS] ----------",
+                "pure_ftpd",
+            ),
+            (
+                "ftp",
+                "220-FileZilla Server 1.8.2\n220 Please visit",
+                "filezilla_server 1.8.2",
+            ),
+            ("ftp", "220 Microsoft FTP Service", "microsoft_ftp"),
+            (
+                "smtp",
+                "220 mail.example.com ESMTP Exim 4.96.2 Tue, 01 Dec 2026",
+                "exim 4.96.2",
+            ),
+            (
+                "smtp",
+                "220 mail.example.com ESMTP Exim 4.90_1 Ubuntu Tue, 01 Dec 2026",
+                "exim 4.90.1",
+            ),
+            (
+                "smtp",
+                "220 mail.example.com ESMTP Postfix (Ubuntu)",
+                "postfix",
+            ),
+            (
+                "smtp",
+                "220 mail.example.com ESMTP Sendmail 8.15.2/8.15.2/Debian-22; Tue",
+                "sendmail 8.15.2",
+            ),
+            ("smtp", "220 mail.example.com ESMTP OpenSMTPD", "opensmtpd"),
+            (
+                "smtp",
+                "220 mx.example.com Microsoft ESMTP MAIL Service ready at Tue",
+                "exchange",
+            ),
+            ("imap", "* OK Dovecot (Ubuntu) ready.", "dovecot"),
+            ("pop3", "+OK Dovecot ready.", "dovecot"),
+            (
+                "sieve",
+                "\"IMPLEMENTATION\" \"Dovecot Pigeonhole\"",
+                "dovecot",
+            ),
+            (
+                "imap",
+                "* OK mail.example.com Cyrus IMAP 3.4.3-Debian server ready",
+                "cyrus_imap 3.4.3",
+            ),
+            ("mysql", "8.0.36-0ubuntu0.22.04.1", "mysql 8.0.36"),
+            ("mysql", "8.4.3", "mysql 8.4.3"),
+            ("mysql", "5.7.44-log", "mysql 5.7.44"),
+            ("mysql", "8.0.36-28", "percona_server 8.0.36"),
+            ("mysql", "5.7.44-48-log", "percona_server 5.7.44"),
+            (
+                "mysql",
+                "5.5.5-10.6.16-MariaDB-0ubuntu0.22.04.1",
+                "mariadb 10.6.16",
+            ),
+            (
+                "mysql",
+                "11.4.2-MariaDB-1:11.4.2+maria~ubu2404",
+                "mariadb 11.4.2",
+            ),
+            ("mysql", "5.7.25-TiDB-v6.5.0", ""),
+            ("mysql", "8.0.mysql_aurora.3.04.0", ""),
+            ("redis", "redis_version:7.2.4", "redis 7.2.4"),
+            (
+                "redis",
+                "redis_version:7.2.4 server_name:valkey valkey_version:8.0.1",
+                "valkey 8.0.1",
+            ),
+            ("redis", "redis_version:6.3.4 server_name:keydb", ""),
+            (
+                "redis",
+                "redis_version:7.2.0 dragonfly_version:df-v1.13.0",
+                "",
+            ),
+            ("memcached", "VERSION 1.6.24", "memcached 1.6.24"),
+            ("mongodb", "7.0.5", "mongodb 7.0.5"),
+            ("mssql", "16.0.4205", "mssql_server 16.0.4205"),
+            ("amqp", "RabbitMQ 3.12.1", "rabbitmq 3.12.1"),
+            ("amqp", "RabbitMQ", ""),
+            ("activemq", "ActiveMQ 5.17.6", "activemq 5.17.6"),
+            (
+                "zookeeper",
+                "Zookeeper version: 3.8.0-5a02, built on 2022",
+                "zookeeper 3.8.0",
+            ),
+            ("http", "SSH-2.0-OpenSSH_9.8", ""),
+        ] {
+            let mut collector = Collector::new(Arc::clone(&rules));
+            collector.observe_greeting(service, text, &location);
+            let found: Vec<String> = collector
+                .finish()
+                .iter()
+                .map(|technology| match &technology.version {
+                    Some(version) => format!("{} {}", technology.product, version.as_str()),
+                    None => technology.product.clone(),
+                })
+                .collect();
+            assert_eq!(found.join(", "), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn greeting_versions_are_exact_enough_to_be_matched() {
+        let rules = Arc::new(rules::load(&[]).unwrap());
+        let location = Url::parse("tcp://203.0.113.5:1").unwrap();
+        for (service, text) in [
+            ("ssh", "SSH-2.0-OpenSSH_9.8"),
+            ("ssh", "SSH-2.0-dropbear_2020.81"),
+            ("ftp", "220 ProFTPD 1.3.5e Server ready."),
+            ("smtp", "220 mail.example.com ESMTP Exim 4.96 Tue"),
+            ("mysql", "8.4.3"),
+        ] {
+            let mut collector = Collector::new(Arc::clone(&rules));
+            collector.observe_greeting(service, text, &location);
+            let technologies = collector.finish();
+            assert_eq!(technologies[0].confidence, Confidence::Medium, "{text}");
+        }
     }
 
     #[test]

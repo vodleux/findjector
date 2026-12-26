@@ -26,9 +26,11 @@ use crate::messages;
 use crate::net::dns::DnsResolver;
 use crate::net::{ClientProfile, HttpClient, HttpResponse, NetError};
 use crate::output::Console;
+use crate::ports::engine::Engine;
+use crate::ports::stage::{Memory, NamedHost, PortStage};
 use crate::report::model::{
-    Confidence, HostReport, IntelSourceStatus, Note, ScanReport, SettingsSummary, SubdomainSection,
-    SubdomainSource, Summary, Technology, ToolInfo,
+    AddressReport, Confidence, HostReport, IntelSourceStatus, Note, ScanReport, SettingsSummary,
+    SubdomainSection, SubdomainSource, Summary, Technology, ToolInfo, technologies_mut,
 };
 use crate::report::{self, compute_summary};
 use crate::sanitize::SafeText;
@@ -40,6 +42,7 @@ const EXIT_OK: i32 = 0;
 const EXIT_ERROR: i32 = 1;
 const EXIT_INTERRUPTED: i32 = 130;
 const MAX_PROBE_NOTES: usize = 20;
+const MAX_SITES_LISTED: usize = 20;
 const MAX_LANDING_BYTES: usize = 64 * 1024;
 
 type ReportWriter = fn(&std::path::Path, &ScanReport) -> std::io::Result<()>;
@@ -85,6 +88,7 @@ fn empty_report(target: &str, started: u64, notes: Vec<Note>) -> ScanReport {
         settings: SettingsSummary::default(),
         intel_sources: Vec::new(),
         subdomains: SubdomainSection::default(),
+        ports: Vec::new(),
         hosts: Vec::new(),
         notes,
         summary: Summary::default(),
@@ -283,14 +287,18 @@ fn needs_mapping(technology: &Technology) -> bool {
     technology.version.is_some() && technology.confidence >= Confidence::Medium
 }
 
-fn outdated_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> RefreshPlan {
+fn outdated_intel<'a>(
+    technologies: impl Iterator<Item = &'a Technology>,
+    rules: &RuleSet,
+    store: &IntelStore,
+) -> RefreshPlan {
     let mut matchable = false;
     let mut cpes = BTreeSet::new();
     let mut osv = BTreeSet::new();
     let mut slugs = BTreeSet::new();
     let mut extensions = BTreeSet::new();
     let mut packages = BTreeSet::new();
-    for technology in hosts.iter().flat_map(|host| host.technologies.iter()) {
+    for technology in technologies {
         if let Some((kind, slug)) = wordpress::parse_product(&technology.product) {
             if technology.version.is_some() {
                 matchable = true;
@@ -326,11 +334,14 @@ fn outdated_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> 
                     osv.insert((ecosystem.clone(), package.clone()));
                 }
             }
-            if let Some(banner) = distro::identify(version, &technology.signals)
-                && let Some(package) = product.source_package(version)
-                && !store.has_fresh_distribution(banner.family, &package)
-            {
-                packages.insert((banner.family, package));
+            if let Some(banner) = distro::identify(version, &technology.signals) {
+                packages.extend(
+                    product
+                        .source_packages(version)
+                        .into_iter()
+                        .filter(|package| !store.has_fresh_distribution(banner.family, package))
+                        .map(|package| (banner.family, package)),
+                );
             }
         }
     }
@@ -361,20 +372,33 @@ pub(crate) fn assess_technology(
         .find(&technology.product)
         .and_then(|index| rules.product(index))?;
     let banner = version.and_then(|version| distro::identify(version, &technology.signals));
-    Some(store.assess(
+    let mut assessment = store.assess(
         product,
         version,
         technology.confidence,
         technology.distribution_hint.is_some(),
         banner.as_ref(),
-    ))
+    );
+    let greeted = technology
+        .signals
+        .iter()
+        .all(|signal| signal.kind == "greeting");
+    if greeted && technology.distribution_hint.is_none() && !assessment.findings.is_empty() {
+        assessment.vulnerability_note = SafeText::from_trusted(&format!(
+            "{}; {}",
+            assessment.vulnerability_note.as_str(),
+            messages::GREETING_BACKPORT_NOTE
+        ));
+    }
+    Some(assessment)
 }
 
-fn enrich(hosts: &mut [HostReport], rules: &RuleSet, store: &IntelStore) {
-    for technology in hosts
-        .iter_mut()
-        .flat_map(|host| host.technologies.iter_mut())
-    {
+fn enrich<'a>(
+    technologies: impl Iterator<Item = &'a mut Technology>,
+    rules: &RuleSet,
+    store: &IntelStore,
+) {
+    for technology in technologies {
         let Some(assessment) = assess_technology(technology, rules, store) else {
             continue;
         };
@@ -393,10 +417,8 @@ async fn probe_all(
     names: Vec<String>,
     parallel: usize,
     cancel: &Cancel,
-) -> (Vec<LiveOrigin>, Vec<String>, BTreeSet<String>) {
-    let mut live = Vec::new();
-    let mut errors = Vec::new();
-    let mut referenced = BTreeSet::new();
+) -> probe::ProbeOutcome {
+    let mut all = probe::ProbeOutcome::default();
     let mut queue = names.into_iter();
     let mut tasks: JoinSet<probe::ProbeOutcome> = JoinSet::new();
     let limit = parallel.saturating_mul(2).max(1);
@@ -409,16 +431,18 @@ async fn probe_all(
         }
         match tasks.join_next().await {
             Some(Ok(outcome)) => {
-                live.extend(outcome.live);
-                errors.extend(outcome.errors);
-                referenced.extend(outcome.referenced);
+                all.live.extend(outcome.live);
+                all.errors.extend(outcome.errors);
+                all.referenced.extend(outcome.referenced);
+                all.answered.extend(outcome.answered);
             }
             Some(Err(_)) => {}
             None => break,
         }
     }
-    live.sort_by(|left, right| left.origin.as_str().cmp(right.origin.as_str()));
-    (live, errors, referenced)
+    all.live
+        .sort_by(|left, right| left.origin.as_str().cmp(right.origin.as_str()));
+    all
 }
 
 fn save_checkpoint(path: Option<&PathBuf>, checkpoint: &Checkpoint, console: &Console) {
@@ -706,18 +730,18 @@ fn group_archived(urls: Vec<Url>, limit_per_host: usize) -> BTreeMap<String, Vec
     grouped
 }
 
-pub(crate) async fn refresh_intel(
+pub(crate) async fn refresh_intel<'a>(
     settings: &Settings,
     offline: bool,
     rules: &RuleSet,
-    hosts: &[HostReport],
+    technologies: impl Iterator<Item = &'a Technology>,
     cancel: &Cancel,
     console: &Console,
     notes: &mut Vec<Note>,
 ) -> IntelStore {
     if !offline && !cancel.is_cancelled() {
         let cached = IntelStore::without_tables(&settings.cache_dir);
-        let refresh = outdated_intel(hosts, rules, &cached);
+        let refresh = outdated_intel(technologies, rules, &cached);
         if !refresh.is_empty() {
             let feeds: Vec<&str> = refresh.feeds.iter().map(|feed| feed.name()).collect();
             console.stage(
@@ -765,6 +789,8 @@ fn settings_summary(
         content_discovery: !plan.skip_content,
         exposure_checks: !plan.skip_exposure,
         takeover_checks: run_subdomains && !plan.skip_takeover,
+        ports: crate::ports::list::describe(&plan.ports),
+        port_connections_per_second: settings.port_connections_per_second(),
         online_intel: !plan.offline,
         content_wordlist_entries: sizes.content,
         subdomain_wordlist_entries: sizes.subdomain,
@@ -807,6 +833,7 @@ struct Prepared {
     checkpoint: Checkpoint,
     resolver: Arc<DnsResolver>,
     client: Arc<HttpClient>,
+    policy: AddressPolicy,
     scope: Scope,
     domain: String,
     run_subdomains: bool,
@@ -845,7 +872,7 @@ fn prepare(session: &mut Session<'_>) -> Result<Prepared, String> {
     let client = build_target_client(
         session.settings,
         scope.clone(),
-        policy,
+        policy.clone(),
         Arc::clone(&resolver),
     )
     .map_err(|error| error.to_string())?
@@ -865,13 +892,28 @@ fn prepare(session: &mut Session<'_>) -> Result<Prepared, String> {
         checkpoint,
         resolver,
         client: Arc::new(client),
+        policy,
         scope,
     })
 }
 
 struct Surface {
     subdomains: SubdomainSection,
+    ports: Vec<AddressReport>,
     hosts: Vec<HostReport>,
+}
+
+impl Surface {
+    fn technologies(&self) -> impl Iterator<Item = &Technology> {
+        let services = self
+            .ports
+            .iter()
+            .flat_map(|address| address.services.iter());
+        self.hosts
+            .iter()
+            .flat_map(|host| host.technologies.iter())
+            .chain(services.flat_map(|service| service.technologies.iter()))
+    }
 }
 
 struct Discovery {
@@ -942,17 +984,11 @@ async fn map_and_scan(session: &mut Session<'_>, prepared: &mut Prepared) -> Sur
     } = initial_discovery(session, prepared).await;
     let archived = group_archived(archived, session.settings.content.max_archive_seeds);
     let words = Arc::new(std::mem::take(&mut prepared.content_words));
-    let host_scan = HostScan {
-        settings: session.settings,
-        plan: session.plan,
-        client: &prepared.client,
-        rules: &prepared.rules,
-        words,
-        archived: &archived,
-        entry: prepared.target.entry.as_ref(),
-        target: session.target_input,
-        cancel: session.cancel,
-    };
+    let engine = Arc::new(Engine::new(
+        session.settings.port_connections_per_second(),
+        session.cancel.clone(),
+    ));
+    let mut memory = Memory::new(std::mem::take(&mut prepared.checkpoint.ports));
     let mut addresses = HostAddresses::new();
     let mut probed: BTreeSet<String> = BTreeSet::new();
     let mut bodies: BTreeMap<String, String> = BTreeMap::new();
@@ -966,11 +1002,6 @@ async fn map_and_scan(session: &mut Session<'_>, prepared: &mut Prepared) -> Sur
     for round in 0..=rounds {
         if session.cancel.is_cancelled() {
             break;
-        }
-        if let Some(expansion) = &expansion {
-            for host in expansion.resolved_hosts(&names) {
-                addresses.insert(host.name, host.addresses);
-            }
         }
         let fresh: Vec<String> = names
             .drain(..)
@@ -987,10 +1018,19 @@ async fn map_and_scan(session: &mut Session<'_>, prepared: &mut Prepared) -> Sur
             break;
         }
         probed.extend(fresh.iter().cloned());
+        let named = named_hosts(&fresh, expansion.as_ref(), session, prepared).await;
+        for host in named.iter().filter(|_| expansion.is_some()) {
+            addresses.insert(host.name.clone(), host.addresses.clone());
+        }
         session
             .console
             .stage("probe", &messages::probing_hosts(fresh.len()));
-        let (live, probe_errors, mut referenced) = probe_all(
+        let probe::ProbeOutcome {
+            mut live,
+            errors,
+            mut referenced,
+            answered,
+        } = probe_all(
             &prepared.client,
             &prepared.target,
             fresh,
@@ -998,11 +1038,16 @@ async fn map_and_scan(session: &mut Session<'_>, prepared: &mut Prepared) -> Sur
             session.cancel,
         )
         .await;
-        for error in probe_errors.iter().take(MAX_PROBE_NOTES) {
+        for error in errors.iter().take(MAX_PROBE_NOTES) {
             session.notes.push(Note::info("probe", error));
         }
-        any_live |= !live.is_empty();
         bodies.extend(landing_bodies(&live));
+        memory.note_answers(&prepared.rules, &answered);
+        if !session.plan.ports.is_empty() && !session.cancel.is_cancelled() {
+            let sites = check_ports(session, prepared, &engine, &named, &live, &mut memory).await;
+            live.extend(sites);
+        }
+        any_live |= !live.is_empty();
         let certificate = certificate_names(&live);
         let redirected: Vec<String> = referenced
             .iter()
@@ -1010,7 +1055,17 @@ async fn map_and_scan(session: &mut Session<'_>, prepared: &mut Prepared) -> Sur
             .collect();
         referenced.extend(
             scan_hosts(
-                &host_scan,
+                &HostScan {
+                    settings: session.settings,
+                    plan: session.plan,
+                    client: &prepared.client,
+                    rules: &prepared.rules,
+                    words: Arc::clone(&words),
+                    archived: &archived,
+                    entry: prepared.target.entry.as_ref(),
+                    target: session.target_input,
+                    cancel: session.cancel,
+                },
                 live,
                 &addresses,
                 &mut prepared.checkpoint,
@@ -1086,7 +1141,110 @@ async fn map_and_scan(session: &mut Session<'_>, prepared: &mut Prepared) -> Sur
     let mut hosts = std::mem::take(&mut prepared.checkpoint.hosts);
     hosts.append(&mut partial);
     sort_hosts(&mut hosts, &prepared.domain);
-    Surface { subdomains, hosts }
+    let mut ports = memory.reports;
+    finish_ports(&mut ports, &hosts, &prepared.domain);
+    Surface {
+        subdomains,
+        ports,
+        hosts,
+    }
+}
+
+async fn named_hosts(
+    names: &[String],
+    expansion: Option<&subdomain::Expansion>,
+    session: &Session<'_>,
+    prepared: &Prepared,
+) -> Vec<NamedHost> {
+    if let Some(expansion) = expansion {
+        return expansion
+            .resolved_hosts(names)
+            .into_iter()
+            .map(|host| NamedHost {
+                name: host.name,
+                addresses: host.addresses,
+                cname_chain: host.cname_chain,
+            })
+            .collect();
+    }
+    let mut named = Vec::new();
+    if session.plan.ports.is_empty() {
+        return named;
+    }
+    for name in names {
+        if let Ok(resolution) = prepared.resolver.resolve(name).await {
+            named.push(NamedHost {
+                name: name.clone(),
+                addresses: resolution.addresses,
+                cname_chain: resolution.cname_chain,
+            });
+        }
+    }
+    named
+}
+
+async fn check_ports(
+    session: &mut Session<'_>,
+    prepared: &mut Prepared,
+    engine: &Arc<Engine>,
+    named: &[NamedHost],
+    live: &[LiveOrigin],
+    memory: &mut Memory,
+) -> Vec<LiveOrigin> {
+    let stage = PortStage {
+        engine: Arc::clone(engine),
+        ports: Arc::new(session.plan.ports.clone()),
+        policy: &prepared.policy,
+        scope: &prepared.scope,
+        target: &prepared.target,
+        domain: &prepared.domain,
+        rules: &prepared.rules,
+        parallel: session.settings.parallel_hosts,
+        max_addresses: session.settings.max_hosts,
+        console: session.console,
+        cancel: session.cancel,
+    };
+    let found = stage.run(&mut prepared.client, named, live, memory).await;
+    session.notes.extend(found.notes);
+    if !session.cancel.is_cancelled() {
+        prepared.checkpoint.ports.clone_from(&memory.reports);
+        save_checkpoint(
+            session.plan.resume.as_ref(),
+            &prepared.checkpoint,
+            session.console,
+        );
+    }
+    found.sites
+}
+
+fn finish_ports(ports: &mut [AddressReport], hosts: &[HostReport], domain: &str) {
+    for report in ports.iter_mut() {
+        for service in &mut report.services {
+            let sites: Vec<&HostReport> = hosts
+                .iter()
+                .filter(|host| {
+                    host.host.as_str() == report.address || report.names.contains(&host.host)
+                })
+                .filter(|host| {
+                    Url::parse(host.origin.as_str())
+                        .is_ok_and(|url| url.port_or_known_default() == Some(service.port))
+                })
+                .take(MAX_SITES_LISTED)
+                .collect();
+            if service.remark.is_none() {
+                service.remark = sites.first().and_then(|host| host.title.clone());
+            }
+            service.web = sites.iter().map(|host| host.origin.clone()).collect();
+        }
+    }
+    ports.sort_by_cached_key(|report| {
+        let rank = report
+            .names
+            .iter()
+            .map(|name| report::host_rank(name.as_str(), domain))
+            .min();
+        (report.skipped.is_some(), rank, report.address.clone())
+    });
 }
 
 fn sort_hosts(hosts: &mut [HostReport], domain: &str) {
@@ -1100,10 +1258,14 @@ fn sort_hosts(hosts: &mut [HostReport], domain: &str) {
 fn finish(
     mut session: Session<'_>,
     mut prepared: Prepared,
-    mut subdomains: SubdomainSection,
-    hosts: Vec<HostReport>,
+    surface: Surface,
     intel_sources: Vec<IntelSourceStatus>,
 ) -> ScanOutcome {
+    let Surface {
+        mut subdomains,
+        ports,
+        hosts,
+    } = surface;
     session.console.finish_stages();
     let live_names: BTreeSet<&str> = hosts.iter().map(|host| host.host.as_str()).collect();
     for record in &mut subdomains.records {
@@ -1134,6 +1296,7 @@ fn finish(
         ),
         intel_sources,
         subdomains,
+        ports,
         hosts,
         notes: session.notes,
         summary: Summary::default(),
@@ -1152,6 +1315,7 @@ fn finish(
     if written && !interrupted {
         prepared.checkpoint.completed = true;
         prepared.checkpoint.subdomains = None;
+        prepared.checkpoint.ports.clear();
         prepared.checkpoint.hosts.clear();
         save_checkpoint(
             session.plan.resume.as_ref(),
@@ -1174,6 +1338,13 @@ pub async fn run_scan(
     console: &Console,
     cancel: &Cancel,
 ) -> ScanOutcome {
+    let mut plan = plan.clone();
+    plan.include_port(
+        Target::parse(target_input)
+            .ok()
+            .and_then(|target| target.port),
+    );
+    let plan = &plan;
     let mut session = Session {
         settings,
         plan,
@@ -1187,24 +1358,32 @@ pub async fn run_scan(
         Ok(prepared) => prepared,
         Err(message) => return session.fail(&message),
     };
-    let Surface {
-        subdomains,
-        mut hosts,
-    } = map_and_scan(&mut session, &mut prepared).await;
+    let mut surface = map_and_scan(&mut session, &mut prepared).await;
     let store = refresh_intel(
         settings,
         plan.offline,
         &prepared.rules,
-        &hosts,
+        surface.technologies(),
         cancel,
         console,
         &mut session.notes,
     )
     .await;
-    enrich(&mut hosts, &prepared.rules, &store);
+    enrich(
+        technologies_mut(&mut surface.hosts, &mut surface.ports),
+        &prepared.rules,
+        &store,
+    );
     let intel_sources = store.finish(&mut session.notes);
     if let Some(events) = &plan.events {
-        for host in &hosts {
+        for address in &surface.ports {
+            events.emit(&serde_json::json!({
+                "event": "ports",
+                "target": target_input,
+                "address": address,
+            }));
+        }
+        for host in &surface.hosts {
             events.emit(&serde_json::json!({
                 "event": "findings",
                 "target": target_input,
@@ -1213,7 +1392,7 @@ pub async fn run_scan(
             }));
         }
     }
-    finish(session, prepared, subdomains, hosts, intel_sources)
+    finish(session, prepared, surface, intel_sources)
 }
 
 #[cfg(test)]

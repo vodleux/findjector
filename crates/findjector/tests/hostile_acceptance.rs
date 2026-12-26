@@ -119,6 +119,7 @@ async fn full_scan_against_hostile_fixture() {
     args.resolver = Some(fixture.dns.to_string());
     args.allow_private = true;
     args.offline = true;
+    args.no_ports = true;
     args.subdomain_wordlist = Some(wordlist);
     args.wordlist = Some(content_words);
     args.rate = Some(200);
@@ -132,7 +133,12 @@ async fn full_scan_against_hostile_fixture() {
     let console = Console::new(true);
     let cancel = Cancel::new();
     let target = args.target.clone().unwrap();
-    let outcome = run_scan(&settings, &plan, &target, &console, &cancel).await;
+    let mut outcome = run_scan(&settings, &plan, &target, &console, &cancel).await;
+    let port = format!(":{}/", fixture.http.port());
+    outcome
+        .report
+        .hosts
+        .retain(|host| host.origin.as_str().ends_with(&port));
     let report = &outcome.report;
     assert_eq!(outcome.exit_code, 0, "notes: {:#?}", report.notes);
 

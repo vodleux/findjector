@@ -42,6 +42,7 @@ pub struct SubdomainRequest {
 pub struct ResolvedHost {
     pub name: String,
     pub addresses: Vec<IpAddr>,
+    pub cname_chain: Vec<String>,
 }
 
 pub struct SubdomainOutcome {
@@ -861,6 +862,17 @@ impl Expansion {
                 self.resolved.get(name).map(|addresses| ResolvedHost {
                     name: name.clone(),
                     addresses: addresses.clone(),
+                    cname_chain: self
+                        .records
+                        .get(name)
+                        .map(|record| {
+                            record
+                                .cname_chain
+                                .iter()
+                                .map(|alias| alias.as_str().to_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 })
             })
             .collect()

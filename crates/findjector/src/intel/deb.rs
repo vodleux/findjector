@@ -79,6 +79,18 @@ pub fn compare(left: &str, right: &str) -> Ordering {
         .then_with(|| compare_part(left.2, right.2))
 }
 
+pub fn adopt_prefix(shown: &str, package: &str) -> Option<String> {
+    let (_, shown_upstream, revision) = split(shown);
+    let (_, package_upstream, _) = split(package);
+    if upstream(package) != shown_upstream {
+        return None;
+    }
+    let end = package
+        .find(package_upstream)?
+        .checked_add(package_upstream.len())?;
+    Some(format!("{}-{revision}", package.get(..end)?))
+}
+
 pub fn upstream(version: &str) -> &str {
     let (_, whole, _) = split(version);
     let shipped = whole
@@ -99,6 +111,35 @@ pub fn compare_upstream(detected: &str, package: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shown_version_takes_epoch_and_repack_mark_from_the_package() {
+        for (shown, package, expected) in [
+            (
+                "9.6p1-3ubuntu13.5",
+                "1:9.6p1-3ubuntu13",
+                Some("1:9.6p1-3ubuntu13.5"),
+            ),
+            (
+                "11.8.9-0+deb13u1",
+                "1:11.8.9+ds-2",
+                Some("1:11.8.9+ds-0+deb13u1"),
+            ),
+            (
+                "8.0.36-0ubuntu1",
+                "8.0.36-0ubuntu0.1",
+                Some("8.0.36-0ubuntu1"),
+            ),
+            ("8.0.36-0ubuntu1", "8.0.37-0ubuntu0.1", None),
+            ("1.0-1", "1:1.0", Some("1:1.0-1")),
+        ] {
+            assert_eq!(
+                adopt_prefix(shown, package).as_deref(),
+                expected,
+                "{package}"
+            );
+        }
+    }
 
     #[test]
     fn versions_are_ordered_like_dpkg() {

@@ -7,6 +7,7 @@ Findjector talks to systems that may be hostile. This document lists what it def
 | Input | Trust | Handling |
 | --- | --- | --- |
 | Target responses (headers, bodies, redirects, DNS) | Hostile | Size caps, scope checks, sanitisation, linear-time parsing |
+| Service greetings and replies | Hostile | At most 4 KiB and a few seconds per port, bounds-checked parsers, sanitisation |
 | Passive sources (crt.sh, CertSpotter, Wayback Machine) | Untrusted data | Names and archived URLs filtered to the target scope; names validated as hostnames |
 | Intel feeds (NVD, OSV, KEV, EPSS, Exploit-DB, endoflife.date, WPVulnerability, Debian and Ubuntu package records) | Untrusted data from fixed HTTPS endpoints | TLS always verified, size caps, schema validation, CVE identifier validation |
 | Reports and checkpoints read back (`diff`, `recheck`, `--resume`) | Untrusted files | Size caps, schema version check, every text field re-sanitised, links rebuilt from validated identifiers |
@@ -15,14 +16,16 @@ Findjector talks to systems that may be hostile. This document lists what it def
 
 ## Network safety
 
-- **Scope.** A domain target covers the domain and its subdomains; an address target covers only that address. A target that is itself a public suffix (`com`, `co.uk`, `github.io`) or a single-label name is refused unless `--allow-public-suffix` is given, because its subdomains belong to other owners. Ports are limited to 80, 443 and the port given in the target. Every request and every redirect hop is checked against scope before it is sent.
+- **Scope.** A domain target covers the domain and its subdomains; an address target covers only that address. A target that is itself a public suffix (`com`, `co.uk`, `github.io`) or a single-label name is refused unless `--allow-public-suffix` is given, because its subdomains belong to other owners. Web requests are limited to ports 80, 443, the port given in the target and, for a single host, ports on which the port check found a website. Every request and every redirect hop is checked against scope before it is sent.
 - **Address policy.** Loopback, private, link-local, reserved and unroutable addresses are refused unless `--allow-private` is given. An address given explicitly as the target is always allowed, because the operator named it. Only `2000::/3` counts as public IPv6, without its documentation and protocol ranges. Cloud metadata addresses (169.254.169.254, 169.254.170.2, 169.254.170.23, 169.254.42.42, 100.100.100.200, 192.0.0.192, 168.63.129.16, fd00:ec2::254, fd00:ec2::23, fd20:ce::254, fd00:42::42) are refused even then, unless the target itself is that address. IPv4-mapped, IPv4-translated, IPv4-compatible, NAT64, 6to4 and Teredo IPv6 forms are unwrapped before classification.
 - **DNS rebinding.** Name resolution goes through a guarded resolver inside the HTTP client. The addresses the connection actually uses are the ones that passed the policy check, so a second DNS answer cannot redirect a request.
 - **Redirects** are followed manually, at most five hops, with loop detection.
 - **Limits.** Connect, read and total timeouts; at most 100 response headers and 64 KiB of header data; 2 MiB of raw body and 4 MiB after decompression; `br` and unknown encodings are not decoded.
-- **Politeness.** Per-host rate limit and concurrency, adaptive slowdown on 429, 503, 502 and 504, `Retry-After` honoured up to 30 seconds, and a host is abandoned after repeated failures.
+- **Politeness.** Per-host rate limit and concurrency, adaptive slowdown on 429, 503, 502 and 504, `Retry-After` honoured up to 30 seconds, and a host is abandoned after repeated failures. The port check opens at most 100 new connections per second to one address by default and 128 at a time.
 - **TLS.** rustls with certificate verification. `--insecure` disables verification for the target only, prints a warning and is recorded in the report. Intel sources always verify.
-- **Methods.** The client used for targets sends only `GET` requests; it refuses `POST` by construction. The intel client may send `POST` with a JSON body, only to the configured OSV endpoint.
+- **Port check.** Connections go only to addresses that in-scope names resolved to and that pass the address policy; the address that was checked is the one that is connected to. Addresses of CDNs, website builders, app platforms and other parties are left out, see [ARCHITECTURE.md](ARCHITECTURE.md#port-check). Findjector never sends a user name, a password or a command that changes anything. Services that do not greet first receive one fixed request: `INFO server` (Redis), `version` (Memcached), `srvr` (ZooKeeper), the TLS question of PostgreSQL, `buildInfo` (MongoDB), the pre-login packet of SQL Server, and the opening packet of AMQP, Remote Desktop, SMB and VNC. Ports without a known service receive a TLS handshake and an HTTP `GET`. When such a port answers neither, it receives the fixed requests above (without SMB and VNC) one after another, each on its own connection. Ports of printers and industrial control systems (102, 502, 515, 789, 1911, 1962, 2404, 4911, 5094, 9100 to 9107, 9600, 20000, 44818, 47808) are never written to.
+- **TLS on service ports.** To read a mail or FTP greeting behind TLS, the certificate is recorded but not verified: nothing confidential is sent, and the greeting is treated as hostile either way. Websites on other ports are verified like every other site.
+- **Methods.** The HTTP client used for targets sends only `GET` requests; it refuses `POST` by construction. The intel client may send `POST` with a JSON body, only to the configured OSV endpoint.
 - **Discovered names.** Host names found in page text, scripts, headers, redirects and certificates go through the same scope check and address policy as everything else. They are resolved before anything is fetched from them, names that do not resolve are dropped, and the total number of hosts stays under `--max-hosts`.
 - **Certificates.** The peer certificate is parsed by a small bounded DER reader (at most 64 KiB, at most 500 names, no recursion) only to report names, issuer and validity; it plays no part in TLS verification, which rustls performs.
 
@@ -46,7 +49,7 @@ Findjector talks to systems that may be hostile. This document lists what it def
 - Clippy denies `unwrap`, `expect`, `panic`, indexing and slicing, unchecked arithmetic and lossy casts outside tests; the release profile keeps overflow checks.
 - Regular expressions use the `regex` crate (no backtracking) with compiled-size limits.
 - No subprocesses and no dynamic code loading.
-- Fuzz targets cover sanitisation, version and CPE parsing, HTML analysis, decompression, robots/sitemap/JavaScript parsing, intel feed parsing, rule files and report rendering.
+- Fuzz targets cover sanitisation, version and CPE parsing, HTML analysis, decompression, robots/sitemap/JavaScript parsing, service greetings, intel feed parsing, rule files and report rendering.
 
 ## Review notes for this release
 
@@ -158,6 +161,7 @@ An eighth review read every module again before 0.3.0:
 ## Operator responsibilities
 
 - Only scan systems you are authorised to test. A domain target includes every subdomain, and some subdomains may point to third-party infrastructure.
+- The port check reaches the whole server. On shared hosting it belongs to the hosting provider; use `--no-ports` unless the provider allows it. Connections to many ports can trigger alerts or a temporary block of your address.
 - `--allow-private` lets Findjector reach internal networks from the machine it runs on. Use it only for lab targets.
 - Reports describe a target's weaknesses. Store and share them accordingly.
 - Debian and Ubuntu package records can remove CVEs from the findings. The removed CVEs are listed in the report with the reason, so you can check them.

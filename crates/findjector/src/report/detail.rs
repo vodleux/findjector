@@ -5,8 +5,8 @@ use crate::sanitize::SafeText;
 use crate::terminal::{Cell, Column, Table, Tone};
 
 use super::model::{
-    ContentKind, CveFinding, DistributionPackage, HostReport, ScanReport, Severity, TakeoverStatus,
-    Technology,
+    AddressReport, ContentKind, CveFinding, DistributionPackage, HostReport, PostureFinding,
+    ScanReport, Severity, TakeoverStatus, Technology, TlsSummary,
 };
 
 const MAX_CONTENT_ROWS: usize = 1_000;
@@ -53,6 +53,24 @@ fn field_table(title: &str) -> Table {
     )
 }
 
+fn tls_facts(tls: &TlsSummary) -> [(&'static str, String); 4] {
+    let shown = |value: Option<&SafeText>| {
+        value
+            .map_or(messages::REPORT_NOT_AVAILABLE, SafeText::as_str)
+            .to_owned()
+    };
+    let names: Vec<&str> = tls.names.iter().map(SafeText::as_str).collect();
+    [
+        (messages::VIEW_TLS_SUBJECT, shown(tls.subject.as_ref())),
+        (messages::VIEW_TLS_ISSUER, shown(tls.issuer.as_ref())),
+        (
+            messages::VIEW_TLS_EXPIRES,
+            messages::report_tls_expiry(tls.not_after.as_deref(), tls.days_remaining),
+        ),
+        (messages::VIEW_TLS_NAMES, names.join(", ")),
+    ]
+}
+
 fn host_facts(host: &HostReport) -> Table {
     let mut table = field_table(messages::REPORT_HOST);
     table.caption(host.origin.as_str());
@@ -78,24 +96,9 @@ fn host_facts(host: &HostReport) -> Table {
         push(messages::REPORT_REDIRECTS, Cell::plain(note.as_str()));
     }
     if let Some(tls) = &host.tls {
-        let none = messages::REPORT_NOT_AVAILABLE;
-        push(
-            messages::VIEW_TLS_SUBJECT,
-            Cell::plain(tls.subject.as_ref().map_or(none, |value| value.as_str())),
-        );
-        push(
-            messages::VIEW_TLS_ISSUER,
-            Cell::plain(tls.issuer.as_ref().map_or(none, |value| value.as_str())),
-        );
-        push(
-            messages::VIEW_TLS_EXPIRES,
-            Cell::plain(&messages::report_tls_expiry(
-                tls.not_after.as_deref(),
-                tls.days_remaining,
-            )),
-        );
-        let names: Vec<&str> = tls.names.iter().map(SafeText::as_str).collect();
-        push(messages::VIEW_TLS_NAMES, Cell::plain(&names.join(", ")));
+        for (label, value) in tls_facts(tls) {
+            push(label, Cell::plain(&value));
+        }
     }
     if let Some(hash) = host.favicon_hash {
         push(
@@ -181,8 +184,8 @@ fn technology_evidence(tech: &Technology) -> Vec<String> {
     lines
 }
 
-fn technologies(host: &HostReport) -> Option<Table> {
-    if host.technologies.is_empty() {
+fn technology_table(origin: &str, technologies: &[Technology]) -> Option<Table> {
+    if technologies.is_empty() {
         return None;
     }
     let mut table = Table::new(
@@ -193,8 +196,8 @@ fn technologies(host: &HostReport) -> Option<Table> {
             Column::flexible(messages::REPORT_EVIDENCE, 24).wrapped(),
         ],
     );
-    table.caption(host.origin.as_str());
-    for tech in &host.technologies {
+    table.caption(origin);
+    for tech in technologies {
         let version = tech.version.as_ref().map_or_else(
             || Cell::dim(messages::REPORT_UNKNOWN_VERSION),
             |version| Cell::plain(version.as_str()),
@@ -237,9 +240,8 @@ fn finding_details(finding: &CveFinding) -> Vec<String> {
     lines
 }
 
-fn findings(host: &HostReport) -> Option<Table> {
-    let mut rows: Vec<(&Technology, &CveFinding)> = host
-        .technologies
+fn finding_table(origin: &str, technologies: &[Technology]) -> Option<Table> {
+    let mut rows: Vec<(&Technology, &CveFinding)> = technologies
         .iter()
         .flat_map(|tech| tech.findings.iter().map(move |finding| (tech, finding)))
         .collect();
@@ -258,7 +260,7 @@ fn findings(host: &HostReport) -> Option<Table> {
             Column::flexible(messages::REPORT_SUMMARY_AND_EVIDENCE, 24).wrapped(),
         ],
     );
-    table.caption(host.origin.as_str());
+    table.caption(origin);
     for (tech, finding) in rows {
         let product = match &tech.version {
             Some(version) => format!("{} {}", tech.name, version.as_str()),
@@ -412,6 +414,60 @@ fn content(host: &HostReport) -> Option<Table> {
     Some(table)
 }
 
+fn posture_table(origin: &str, posture: &[PostureFinding]) -> Option<Table> {
+    checks(
+        messages::REPORT_POSTURE,
+        origin,
+        posture.iter().map(|item| {
+            (
+                item.severity,
+                item.title.clone(),
+                item.url.as_str().to_owned(),
+                item.evidence.as_str().to_owned(),
+            )
+        }),
+    )
+}
+
+fn address_facts(address: &AddressReport) -> Table {
+    let mut table = field_table(messages::REPORT_ADDRESS);
+    table.caption(&address.address);
+    let mut push = |label: &str, text: &str| {
+        table.push(vec![Cell::dim(label), Cell::plain(text)]);
+    };
+    if !address.names.is_empty() {
+        let names: Vec<&str> = address.names.iter().map(SafeText::as_str).collect();
+        push(messages::REPORT_NAMES, &names.join(", "));
+    }
+    push(
+        messages::REPORT_OPEN_PORTS,
+        &messages::report_address(address),
+    );
+    for service in &address.services {
+        for (label, value) in service.tls.iter().flat_map(tls_facts) {
+            push(&format!("{} · {label}", service.port), &value);
+        }
+    }
+    table
+}
+
+pub fn address_tables(address: &AddressReport) -> Vec<Table> {
+    let mut tables = vec![address_facts(address)];
+    for service in &address.services {
+        let endpoint = service.endpoint.as_str();
+        tables.extend(
+            [
+                technology_table(endpoint, &service.technologies),
+                finding_table(endpoint, &service.technologies),
+                posture_table(endpoint, &service.posture),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+    }
+    tables
+}
+
 pub fn host_tables(host: &HostReport) -> Vec<Table> {
     let origin = host.origin.as_str();
     let exposures = checks(
@@ -426,24 +482,12 @@ pub fn host_tables(host: &HostReport) -> Vec<Table> {
             )
         }),
     );
-    let posture = checks(
-        messages::REPORT_POSTURE,
-        origin,
-        host.posture.iter().map(|item| {
-            (
-                item.severity,
-                item.title.clone(),
-                item.url.as_str().to_owned(),
-                item.evidence.as_str().to_owned(),
-            )
-        }),
-    );
     [
         Some(host_facts(host)),
-        technologies(host),
-        findings(host),
+        technology_table(origin, &host.technologies),
+        finding_table(origin, &host.technologies),
         exposures,
-        posture,
+        posture_table(origin, &host.posture),
         javascript(host),
         content(host),
     ]

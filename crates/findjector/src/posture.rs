@@ -9,6 +9,7 @@ use crate::net::{HttpClient, HttpResponse};
 use crate::report::model::{PostureFinding, Severity, TlsSummary};
 use crate::sanitize::SafeText;
 
+pub const NAME_MISMATCH: &str = "tls-name-mismatch";
 const HSTS_MINIMUM_SECONDS: u64 = 15_552_000;
 const EXPIRY_WARNING_DAYS: i64 = 30;
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -455,7 +456,7 @@ pub fn tls_summary(
         && !covers(&facts.dns_names, host)
     {
         findings.push(finding(
-            "tls-name-mismatch",
+            NAME_MISMATCH,
             Severity::Medium,
             messages::POSTURE_TLS_NAME_MISMATCH,
             url,
@@ -487,11 +488,14 @@ pub fn tls_summary(
     (summary, findings)
 }
 
-pub fn tls_for(response: &HttpResponse) -> Option<(TlsSummary, Vec<PostureFinding>)> {
-    let der = response.certificate.as_ref()?;
+pub fn tls_of(der: &[u8], url: &Url) -> Option<(TlsSummary, Vec<PostureFinding>)> {
     let facts = cert::parse(der)?;
     let now = i64::try_from(clock::unix_now()).unwrap_or(i64::MAX);
-    Some(tls_summary(&facts, &response.url, now))
+    Some(tls_summary(&facts, url, now))
+}
+
+pub fn tls_for(response: &HttpResponse) -> Option<(TlsSummary, Vec<PostureFinding>)> {
+    tls_of(response.certificate.as_ref()?, &response.url)
 }
 
 pub fn murmur3_32(data: &[u8], seed: u32) -> u32 {

@@ -150,6 +150,18 @@ pub fn render(report: &ScanReport) -> String {
         messages::REPORT_DETAILS,
         messages::VIEW_DETAILS_HINT
     );
+    for address in &report.ports {
+        let _ = write!(
+            out,
+            "<details><summary><span class=\"closed\">▸</span><span class=\"open\">▾</span> <b>{}</b>  <span class=\"d\">{}</span></summary><div class=\"gap\"></div>",
+            escape(&address.address),
+            escape(&messages::report_address(address))
+        );
+        for table in detail::address_tables(address) {
+            block(&mut out, &table);
+        }
+        out.push_str("</details>");
+    }
     for host in &report.hosts {
         let _ = write!(
             out,
@@ -194,7 +206,7 @@ mod tests {
 
     #[test]
     fn hostile_strings_are_escaped_and_no_script_can_run() {
-        let text = render(&fixtures::report());
+        let text = render(&fixtures::report_with_services());
         assert!(!text.contains("<script"));
         assert!(text.contains("&lt;script&gt;"));
         assert!(!text.contains("href=\"javascript"));
@@ -210,7 +222,7 @@ mod tests {
 
     #[test]
     fn report_uses_terminal_tables() {
-        let text = render(&fixtures::report());
+        let text = render(&fixtures::report_with_services());
         assert!(text.contains("╭"));
         assert!(text.contains("■ Overview"));
         assert!(text.contains("<pre>"));

@@ -1,6 +1,8 @@
+mod ports;
 mod report;
 mod terminal;
 
+pub use ports::*;
 pub use report::*;
 pub use terminal::*;
 
@@ -44,8 +46,8 @@ pub const CLI_SCAN_PROFILE: &str = "Preset budgets: quick (fast overview), stand
 pub const CLI_SCAN_FAIL_ON: &str =
     "Exit with code 3 when a finding at or above this severity is reported (for CI)";
 pub const CLI_SCAN_JSONL: &str =
-    "Stream one JSON object per finished host and per finished target to this new file";
-pub const CLI_DIFF_FAIL_ON_NEW: &str = "Exit with code 3 when the newer report adds CVEs, KEV listings, exposures, posture findings or takeover candidates";
+    "Stream one JSON object per finished host, address and target to this new file";
+pub const CLI_DIFF_FAIL_ON_NEW: &str = "Exit with code 3 when the newer report adds CVEs, KEV listings, exposures, posture findings, takeover candidates or open ports";
 pub const CLI_SCAN_JSON: &str = "Write the JSON report to this file";
 pub const CLI_SCAN_MARKDOWN: &str = "Write the Markdown report to this file";
 pub const CLI_SCAN_WORDLIST: &str = "Wordlist for content discovery (default: embedded list)";
@@ -536,6 +538,8 @@ pub fn package_label(
     format!("{package} on {distribution} {}", releases.join(" or "))
 }
 
+pub const RULED_OUT_OTHER_SYSTEM: &str = "NVD lists it only together with other operating systems";
+
 pub fn package_assessment(
     label: &str,
     counts: &[(usize, &str)],
@@ -725,6 +729,8 @@ pub const RULE_TOO_MANY_ENTRIES: &str = "too many entries in one rule file";
 pub const RULE_TOO_MANY_FILES: &str = "too many rule files";
 pub const RULE_EXACT_COMPONENTS: &str = "exact_components must be between 1 and 4";
 pub const RULE_HEADER_NEEDS_KEY: &str = "header rules need a key (the header name)";
+pub const RULE_GREETING_NEEDS_KEY: &str =
+    "greeting rules need a key (the service name, such as ssh)";
 
 pub fn rule_bad_id(id: &str) -> String {
     format!("invalid identifier {id:?}: use lowercase letters, digits, '-' and '_'")
@@ -737,6 +743,8 @@ pub fn rule_duplicate_product(id: &str) -> String {
 pub fn rule_bad_label(id: &str) -> String {
     format!("product {id:?} has an invalid name or category")
 }
+
+pub const RULE_TOO_MANY_PACKAGES: &str = "at most four source packages can be named";
 
 pub fn rule_bad_source_package(text: &str) -> String {
     format!(
@@ -861,6 +869,7 @@ pub fn stage_label(key: &str) -> &'static str {
     match key {
         "subdomains" => "Subdomain discovery",
         "probe" => "Probing hosts",
+        "ports" => "Checking ports",
         "host" | "hosts" => "Scanning hosts",
         "takeover" => "Takeover checks",
         "intel" => "Vulnerability intel",
@@ -941,6 +950,14 @@ pub const EXPOSURE_DOTNET: &str = "ASP.NET diagnostics page is public";
 pub const EXPOSURE_ACTUATOR_ENV: &str = "Spring Boot actuator environment endpoint is public";
 pub const EXPOSURE_ACTUATOR: &str = "Spring Boot actuator index is public";
 pub const EXPOSURE_PPROF: &str = "Go pprof profiling endpoint is public";
+pub const EXPOSURE_DOCKER_API: &str = "Docker API answers without a login";
+pub const EXPOSURE_SEARCH_CLUSTER: &str = "Elasticsearch or OpenSearch answers without a login";
+pub const EXPOSURE_KUBELET: &str = "Kubernetes node API lists its pods without a login";
+pub const EXPOSURE_JUPYTER: &str = "Jupyter lists its files without a login";
+pub const EXPOSURE_COUCHDB: &str = "CouchDB lists its databases without a login";
+pub const EXPOSURE_CONSUL: &str = "Consul agent API answers without a login";
+pub const EXPOSURE_SOLR: &str = "Solr admin API answers without a login";
+pub const EXPOSURE_PROMETHEUS: &str = "Prometheus configuration is public";
 pub const EXPOSURE_API_DESCRIPTION: &str = "API description document is public";
 pub const EXPOSURE_AWS: &str = "AWS credentials file is publicly readable";
 pub const EXPOSURE_PRIVATE_KEY: &str = "Private key is publicly readable";
@@ -967,6 +984,14 @@ pub const EVIDENCE_ACTUATOR_ENV: &str =
     "JSON with propertySources and activeProfiles (values not stored)";
 pub const EVIDENCE_ACTUATOR: &str = "actuator links document";
 pub const EVIDENCE_PPROF: &str = "pprof index page";
+pub const EVIDENCE_DOCKER_API: &str = "version reply of the Docker Engine API";
+pub const EVIDENCE_SEARCH_CLUSTER: &str = "cluster health reply";
+pub const EVIDENCE_KUBELET: &str = "pod list (contents not stored)";
+pub const EVIDENCE_JUPYTER: &str = "directory listing of the contents API (names not stored)";
+pub const EVIDENCE_COUCHDB: &str = "database list (names not stored)";
+pub const EVIDENCE_CONSUL: &str = "agent configuration (contents not stored)";
+pub const EVIDENCE_SOLR: &str = "system information reply";
+pub const EVIDENCE_PROMETHEUS: &str = "configuration reply (contents not stored)";
 pub const EVIDENCE_API_DESCRIPTION: &str = "Swagger/OpenAPI document with paths";
 pub const EVIDENCE_AWS_CREDENTIALS: &str =
     "profile section with aws_access_key_id (values not stored)";

@@ -10,7 +10,7 @@ use crate::messages;
 use crate::output::Console;
 use crate::report::compute_summary;
 use crate::report::model::{
-    CveFinding, DistributionPackage, HostReport, Note, SCHEMA_VERSION, ScanReport, Technology,
+    CveFinding, DistributionPackage, Note, SCHEMA_VERSION, ScanReport, Technology,
 };
 use crate::scan::{assess_technology, refresh_intel, tool_info, write_outputs};
 
@@ -32,9 +32,9 @@ pub struct FindingKey {
 }
 
 impl FindingKey {
-    pub fn new(host: &HostReport, technology: &Technology, finding: &CveFinding) -> Self {
+    pub fn new(origin: &str, technology: &Technology, finding: &CveFinding) -> Self {
         Self {
-            origin: host.origin.as_str().to_owned(),
+            origin: origin.to_owned(),
             product: technology.product.clone(),
             version: technology
                 .version
@@ -165,13 +165,10 @@ fn merge(technology: &mut Technology, assessment: Assessment, feeds: &Feeds) {
     technology.findings = findings;
 }
 
-fn reassess(hosts: &mut [HostReport], rules: &RuleSet, store: &IntelStore) -> BTreeSet<String> {
+fn reassess(report: &mut ScanReport, rules: &RuleSet, store: &IntelStore) -> BTreeSet<String> {
     let feeds = Feeds::of(store);
     let mut kept = BTreeSet::new();
-    for technology in hosts
-        .iter_mut()
-        .flat_map(|host| host.technologies.iter_mut())
-    {
+    for technology in report.technologies_mut() {
         let checked_before = technology.cves_checked || !technology.findings.is_empty();
         let complete = match assess_technology(technology, rules, store) {
             Some(assessment) => {
@@ -190,11 +187,11 @@ fn reassess(hosts: &mut [HostReport], rules: &RuleSet, store: &IntelStore) -> BT
 
 fn keys(report: &ScanReport) -> BTreeMap<FindingKey, bool> {
     let mut found = BTreeMap::new();
-    for host in &report.hosts {
-        for technology in &host.technologies {
+    for component in report.components() {
+        for technology in component.technologies {
             for finding in &technology.findings {
                 let exploited = found
-                    .entry(FindingKey::new(host, technology, finding))
+                    .entry(FindingKey::new(component.location, technology, finding))
                     .or_insert(false);
                 *exploited |= finding.known_exploited.is_some();
             }
@@ -205,9 +202,7 @@ fn keys(report: &ScanReport) -> BTreeMap<FindingKey, bool> {
 
 fn end_of_life(report: &ScanReport) -> BTreeSet<String> {
     report
-        .hosts
-        .iter()
-        .flat_map(|host| host.technologies.iter())
+        .technologies()
         .filter(|technology| {
             technology
                 .lifecycle
@@ -258,7 +253,7 @@ pub async fn run_recheck(
         settings,
         plan.offline,
         rules,
-        &report.hosts,
+        report.technologies(),
         cancel,
         console,
         &mut notes,
@@ -272,7 +267,7 @@ pub async fn run_recheck(
             written: false,
         };
     }
-    let kept = reassess(&mut report.hosts, rules, &store);
+    let kept = reassess(&mut report, rules, &store);
     let sources = store.finish(&mut notes);
     notes.push(Note::info(
         STAGE,

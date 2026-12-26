@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -602,23 +602,42 @@ impl IntelStore {
         banner: &Banner,
         name: &str,
         version: &str,
+        elsewhere: &BTreeSet<String>,
         findings: &mut Vec<CveFinding>,
     ) -> Option<DistributionPackage> {
         let records = self.package_records(banner.family, name)?;
-        let releases = records.candidates(banner, version);
+        let banner = Banner {
+            family: banner.family,
+            installed: banner
+                .installed
+                .as_deref()
+                .and_then(|installed| records.package_version(installed)),
+        };
+        let releases = records.candidates(&banner, version);
         if releases.is_empty() {
             return None;
         }
         let mut ruled_out = Vec::new();
         findings.retain_mut(|finding| {
             let published = finding.published.as_ref().map(SafeText::as_str);
-            let Some(judgement) = records.judge(
+            let judgement = records.judge(
                 finding.cve.as_str(),
                 published,
                 &releases,
                 version,
                 banner.installed.as_deref(),
-            ) else {
+            );
+            let unrecorded = judgement
+                .as_ref()
+                .is_none_or(|judgement| judgement.verdict == Verdict::NotListed);
+            if unrecorded && elsewhere.contains(finding.cve.as_str()) {
+                ruled_out.push(RuledOutCve {
+                    cve: finding.cve.clone(),
+                    reason: SafeText::from_trusted(messages::RULED_OUT_OTHER_SYSTEM),
+                });
+                return false;
+            }
+            let Some(judgement) = judgement else {
                 return true;
             };
             let details = release_details(banner.family, &judgement);
@@ -718,6 +737,7 @@ impl IntelStore {
             };
         }
         let mut findings: Vec<CveFinding> = Vec::new();
+        let mut elsewhere: BTreeSet<String> = BTreeSet::new();
         let mut cached = 0_usize;
         for (vendor, name) in &product.cpes {
             let Some(entries) = self.nvd_entries(vendor, name) else {
@@ -736,6 +756,9 @@ impl IntelStore {
                 if let Some(detail) =
                     matcher::match_cve(&vulnerability.cve, vendor, name, &parsed, product.scheme)
                 {
+                    if banner.is_some_and(|banner| banner.family.excluded_by(&detail.conditions)) {
+                        elsewhere.insert(vulnerability.cve.id.clone());
+                    }
                     findings.push(self.finding(vulnerability, &detail));
                 }
             }
@@ -759,9 +782,12 @@ impl IntelStore {
         if cached == 0 {
             return partial(messages::NVD_CACHE_MISSING_NOTE);
         }
-        let package = banner
-            .zip(product.source_package(text))
-            .and_then(|(banner, name)| self.judge_package(banner, &name, text, &mut findings));
+        let names = product.source_packages(text);
+        let package = banner.and_then(|banner| {
+            names
+                .iter()
+                .find_map(|name| self.judge_package(banner, name, text, &elsewhere, &mut findings))
+        });
         if distro {
             for finding in findings
                 .iter_mut()
@@ -786,12 +812,14 @@ impl IntelStore {
             remarks.push(messages::PARTIAL_DATA_NOTE.to_owned());
         }
         if package.is_none()
-            && let Some((banner, name)) = banner.zip(product.source_package(text))
-            && !self.has_distribution(banner.family, &name)
+            && let Some(banner) = banner
+            && let Some(name) = names
+                .iter()
+                .find(|name| !self.has_distribution(banner.family, name))
         {
             remarks.push(messages::package_records_missing(
                 banner.family.name(),
-                &name,
+                name,
             ));
         }
         Assessment {

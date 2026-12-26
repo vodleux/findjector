@@ -2,6 +2,7 @@ pub mod cert;
 pub mod decode;
 pub mod dns;
 pub mod throttle;
+pub mod tls;
 
 use std::borrow::Cow;
 use std::error::Error;
@@ -30,6 +31,7 @@ const IDLE_POOL_TIMEOUT: Duration = Duration::from_secs(30);
 const ADVERTISED_ENCODINGS: &str = "gzip, deflate";
 const HOST_FAILURE_LIMIT: u32 = 15;
 const HOST_OVERLOAD_LIMIT: u32 = 60;
+const MAX_WRAPPED_ERRORS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetError {
@@ -39,6 +41,7 @@ pub enum NetError {
     Dns(String),
     Connect(String),
     Tls(String),
+    Certificate(String),
     Timeout,
     HeadersTooLarge,
     Protocol(String),
@@ -54,7 +57,7 @@ impl fmt::Display for NetError {
             Self::AddressDenied(denied) => denied.to_string(),
             Self::Dns(detail) => messages::net_dns_failed(detail),
             Self::Connect(detail) => messages::net_connect_failed(detail),
-            Self::Tls(detail) => messages::net_tls_failed(detail),
+            Self::Tls(detail) | Self::Certificate(detail) => messages::net_tls_failed(detail),
             Self::Timeout => messages::NET_TIMEOUT.to_owned(),
             Self::HeadersTooLarge => messages::NET_HEADERS_TOO_LARGE.to_owned(),
             Self::Protocol(detail) => messages::net_protocol_failed(detail),
@@ -80,6 +83,7 @@ impl NetError {
                 | Self::Protocol(_)
                 | Self::HeadersTooLarge
                 | Self::Tls(_)
+                | Self::Certificate(_)
         )
     }
 }
@@ -190,6 +194,7 @@ pub enum RedirectStop {
 pub struct RedirectTrail {
     pub response: HttpResponse,
     pub hops: Vec<Url>,
+    pub passed: Vec<(Url, Headers)>,
     pub stopped: Option<RedirectStop>,
 }
 
@@ -249,12 +254,13 @@ impl Resolve for GuardedResolver {
     }
 }
 
+#[derive(Clone)]
 pub struct HttpClient {
     inner: reqwest::Client,
     scope: Scope,
     policy: Arc<AddressPolicy>,
     limits: NetLimits,
-    throttle: Throttle,
+    throttle: Arc<Throttle>,
     require_https: bool,
     allow_post: bool,
     cancel: Cancel,
@@ -292,7 +298,7 @@ impl HttpClient {
             scope: profile.scope,
             policy,
             limits: profile.limits,
-            throttle: Throttle::new(&profile.throttle),
+            throttle: Arc::new(Throttle::new(&profile.throttle)),
             require_https: profile.require_https,
             allow_post: profile.allow_post,
             cancel: Cancel::new(),
@@ -308,6 +314,22 @@ impl HttpClient {
     pub fn with_cancel(mut self, cancel: Cancel) -> Self {
         self.cancel = cancel;
         self
+    }
+
+    #[must_use]
+    pub fn admitting(&self, endpoints: impl IntoIterator<Item = (String, u16)>) -> Self {
+        Self {
+            scope: self.scope.admitting(endpoints),
+            ..self.clone()
+        }
+    }
+
+    #[must_use]
+    pub fn hurried(&self, total: Duration) -> Self {
+        let mut client = self.clone();
+        client.limits.total_timeout = total;
+        client.limits.max_attempts = 1;
+        client
     }
 
     pub async fn pause(&self, duration: Duration) -> Result<(), NetError> {
@@ -431,6 +453,7 @@ impl HttpClient {
 
     pub async fn get_following(&self, start: &Url) -> Result<RedirectTrail, NetError> {
         let mut hops: Vec<Url> = vec![start.clone()];
+        let mut passed: Vec<(Url, Headers)> = Vec::new();
         let mut current = start.clone();
         loop {
             let response = self.get(&current).await?;
@@ -438,6 +461,7 @@ impl HttpClient {
                 return Ok(RedirectTrail {
                     response,
                     hops,
+                    passed,
                     stopped: None,
                 });
             };
@@ -456,10 +480,12 @@ impl HttpClient {
                 return Ok(RedirectTrail {
                     response,
                     hops,
+                    passed,
                     stopped: stop,
                 });
             }
             hops.push(next.clone());
+            passed.push((current, response.headers));
             current = next;
         }
     }
@@ -587,6 +613,17 @@ fn describe(error: &(dyn Error + 'static)) -> String {
     sanitize::strip_unsafe(&parts.join(": "), ERROR_DETAIL_LIMIT)
 }
 
+fn tls_error<'a>(layer: &'a (dyn Error + 'static)) -> Option<&'a rustls::Error> {
+    let mut current = layer;
+    for _ in 0..MAX_WRAPPED_ERRORS {
+        if let Some(found) = current.downcast_ref::<rustls::Error>() {
+            return Some(found);
+        }
+        current = current.downcast_ref::<std::io::Error>()?.get_ref()?;
+    }
+    None
+}
+
 fn classify(error: &reqwest::Error) -> NetError {
     let mut current: Option<&(dyn Error + 'static)> = Some(error);
     while let Some(layer) = current {
@@ -596,8 +633,12 @@ fn classify(error: &reqwest::Error) -> NetError {
         if let Some(dns) = layer.downcast_ref::<DnsError>() {
             return NetError::Dns(dns.to_string());
         }
-        if let Some(tls) = layer.downcast_ref::<rustls::Error>() {
-            return NetError::Tls(sanitize::strip_unsafe(&tls.to_string(), ERROR_DETAIL_LIMIT));
+        if let Some(tls) = tls_error(layer) {
+            let detail = sanitize::strip_unsafe(&tls.to_string(), ERROR_DETAIL_LIMIT);
+            return match tls {
+                rustls::Error::InvalidCertificate(_) => NetError::Certificate(detail),
+                _ => NetError::Tls(detail),
+            };
         }
         current = layer.source();
     }
@@ -640,6 +681,18 @@ mod tests {
             certificate: None,
             elapsed: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn tls_errors_are_found_inside_io_errors() {
+        let expired = || rustls::Error::InvalidCertificate(rustls::CertificateError::Expired);
+        let wrapped = std::io::Error::other(expired());
+        assert!(tls_error(&wrapped).is_some_and(|found| *found == expired()));
+        let twice = std::io::Error::other(std::io::Error::other(expired()));
+        assert!(tls_error(&twice).is_some());
+        assert!(tls_error(&expired()).is_some());
+        assert!(tls_error(&std::io::Error::other("plain")).is_none());
+        assert!(tls_error(&std::io::Error::from_raw_os_error(111)).is_none());
     }
 
     #[test]

@@ -2,6 +2,7 @@
 id = "cloudflare"
 name = "Cloudflare"
 category = "cdn"
+hosted = true
 
 [[rule]]
 product = "cloudflare"
@@ -24,6 +25,7 @@ pattern = '^(?:__cf_bm|cf_clearance|__cflb|__cfruid)$'
 id = "akamai"
 name = "Akamai"
 category = "cdn"
+hosted = true
 
 [[rule]]
 product = "akamai"
@@ -46,6 +48,7 @@ pattern = '^(?:ak_bmsc|bm_sz|_abck)$'
 id = "fastly"
 name = "Fastly"
 category = "cdn"
+hosted = true
 
 [[rule]]
 product = "fastly"
@@ -63,6 +66,7 @@ pattern = '^cache-[a-z0-9-]+'
 id = "cloudfront"
 name = "Amazon CloudFront"
 category = "cdn"
+hosted = true
 
 [[rule]]
 product = "cloudfront"
@@ -80,6 +84,7 @@ pattern = '\(CloudFront\)'
 id = "aws_elb"
 name = "AWS Elastic Load Balancing"
 category = "cdn"
+hosted = true
 
 [[rule]]
 product = "aws_elb"
@@ -96,6 +101,7 @@ pattern = '(?i)^awselb/'
 id = "aws_waf"
 name = "AWS WAF"
 category = "waf"
+hosted = true
 
 [[rule]]
 product = "aws_waf"
@@ -106,6 +112,7 @@ pattern = '^aws-waf-token$'
 id = "azure_front_door"
 name = "Azure Front Door"
 category = "cdn"
+hosted = true
 
 [[rule]]
 product = "azure_front_door"
@@ -117,6 +124,7 @@ pattern = '.'
 id = "google_frontend"
 name = "Google Front End"
 category = "cdn"
+hosted = true
 
 [[rule]]
 product = "google_frontend"
@@ -134,6 +142,7 @@ pattern = '\b1\.1 google\b'
 id = "vercel"
 name = "Vercel"
 category = "cdn"
+hosted = true
 
 [[rule]]
 product = "vercel"
@@ -145,6 +154,7 @@ pattern = '.'
 id = "netlify"
 name = "Netlify"
 category = "cdn"
+hosted = true
 
 [[rule]]
 product = "netlify"
@@ -156,6 +166,7 @@ pattern = '.'
 id = "github_pages"
 name = "GitHub Pages"
 category = "cdn"
+hosted = true
 
 [[rule]]
 product = "github_pages"
@@ -164,9 +175,81 @@ key = "server"
 pattern = '^GitHub\.com$'
 
 [[product]]
+id = "heroku"
+name = "Heroku"
+category = "hosting"
+hosted = true
+
+[[rule]]
+product = "heroku"
+kind = "header"
+key = "server"
+pattern = '^Heroku$'
+
+[[rule]]
+product = "heroku"
+kind = "header"
+key = "via"
+pattern = '\b(?:heroku-router|vegur)\b'
+
+[[product]]
+id = "fly_io"
+name = "Fly.io"
+category = "hosting"
+hosted = true
+
+[[rule]]
+product = "fly_io"
+kind = "header"
+key = "server"
+pattern = '^Fly/'
+
+[[rule]]
+product = "fly_io"
+kind = "header"
+key = "fly-request-id"
+pattern = '.'
+
+[[product]]
+id = "wordpress_com"
+name = "WordPress.com"
+category = "hosting"
+hosted = true
+
+[[rule]]
+product = "wordpress_com"
+kind = "header"
+key = "host-header"
+pattern = '^WordPress\.com$'
+
+[[product]]
+id = "tilda"
+name = "Tilda"
+category = "hosting"
+hosted = true
+
+[[rule]]
+product = "tilda"
+kind = "header"
+key = "x-tilda-server"
+pattern = '.'
+
+[[product]]
+id = "azure_app_service"
+name = "Azure App Service"
+category = "hosting"
+hosted = true
+
+[[rule]]
+product = "azure_app_service"
+kind = "cookie"
+pattern = '^ARRAffinity(?:SameSite)?$'
+
+[[product]]
 id = "bunnycdn"
 name = "Bunny CDN"
 category = "cdn"
+hosted = true
 
 [[rule]]
 product = "bunnycdn"
@@ -178,6 +261,7 @@ pattern = '(?i)^BunnyCDN'
 id = "keycdn"
 name = "KeyCDN"
 category = "cdn"
+hosted = true
 
 [[rule]]
 product = "keycdn"
@@ -189,6 +273,7 @@ pattern = '(?i)^keycdn-engine$'
 id = "ddos_guard"
 name = "DDoS-Guard"
 category = "waf"
+hosted = true
 
 [[rule]]
 product = "ddos_guard"
@@ -200,6 +285,7 @@ pattern = '(?i)^ddos-guard$'
 id = "sucuri"
 name = "Sucuri Website Firewall"
 category = "waf"
+hosted = true
 
 [[rule]]
 product = "sucuri"
@@ -217,6 +303,7 @@ pattern = '(?i)^Sucuri/Cloudproxy'
 id = "imperva"
 name = "Imperva Cloud WAF"
 category = "waf"
+hosted = true
 
 [[rule]]
 product = "imperva"

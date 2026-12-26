@@ -1,6 +1,6 @@
 [package]
 name = "hostile-target"
-description = "Local hostile HTTP and DNS target for Findjector tests"
+description = "Local hostile HTTP, DNS and service target for Findjector tests"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

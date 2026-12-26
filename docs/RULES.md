@@ -20,6 +20,7 @@ cpe = ["acme:portal"]
 osv = ["npm:acme-portal-client"]
 eol = "acme-portal"
 source_package = "acme-portal"
+hosted = false
 scheme = "generic"
 exact_components = 3
 ```
@@ -33,7 +34,8 @@ exact_components = 3
 | `osv` | no | OSV `ecosystem:package` pairs (ecosystems: `npm`, `PyPI`, `Packagist`, `RubyGems`, `Maven`, `Go`, `NuGet`, `crates.io`) matched by exact version |
 | `version_note` | no | Up to 300 characters shown instead of a CVE result when the product has no CPE or OSV mapping, for example to explain that its version string cannot be matched |
 | `eol` | no | endoflife.date product slug |
-| `source_package` | no | Debian and Ubuntu source package, used when a banner names one of them; `{major}` and `{minor}` are replaced from the version (`php{major}.{minor}`) |
+| `source_package` | no | Debian and Ubuntu source package, or a list of up to four, used when a banner names one of them; `{major}` and `{minor}` are replaced from the version (`php{major}.{minor}`) |
+| `hosted` | no | `true` for an edge service that answers from its own machines, such as a CDN. Addresses whose responses match one of its header or cookie rules are left out of the port check |
 | `scheme` | no | `generic` (default) or `openssl` for letter releases such as `1.0.2k` |
 | `exact_components` | no | Number of numeric components a version needs before it is matched against CVEs (1 to 4, default 3) |
 
@@ -57,6 +59,7 @@ version = 1
 | `script` | Absolute URLs of scripts and stylesheets referenced by pages |
 | `url` | The path of successful responses |
 | `javascript` | The first 512 KiB of JavaScript and CSS responses |
+| `greeting` | What a service on an open port answered. `key` is the service (required): `ssh`, `ftp`, `smtp`, `pop3`, `imap`, `sieve`, `mysql`, `redis`, `memcached`, `mongodb`, `mssql`, `amqp`, `activemq`, `zookeeper`, `rsync` or `vnc` |
 
 `version` is the number of the capture group that holds the version. Leave it out for presence-only rules.
 

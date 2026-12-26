@@ -1,6 +1,10 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::sanitize::SafeText;
+use crate::scope::bracketed;
 
 pub const SCHEMA_VERSION: u32 = 3;
 pub const OLDEST_READABLE_SCHEMA: u32 = 2;
@@ -25,9 +29,109 @@ pub struct ScanReport {
     pub settings: SettingsSummary,
     pub intel_sources: Vec<IntelSourceStatus>,
     pub subdomains: SubdomainSection,
+    #[serde(default)]
+    pub ports: Vec<AddressReport>,
     pub hosts: Vec<HostReport>,
     pub notes: Vec<Note>,
     pub summary: Summary,
+}
+
+pub struct Component<'a> {
+    pub host: Cow<'a, str>,
+    pub location: &'a str,
+    pub technologies: &'a [Technology],
+    pub posture: &'a [PostureFinding],
+}
+
+impl ScanReport {
+    pub fn services(&self) -> impl Iterator<Item = &ServiceReport> {
+        self.ports
+            .iter()
+            .flat_map(|address| address.services.iter())
+    }
+
+    pub fn components(&self) -> impl Iterator<Item = Component<'_>> {
+        self.hosts
+            .iter()
+            .map(HostReport::component)
+            .chain(self.services().map(ServiceReport::component))
+    }
+
+    pub fn technologies(&self) -> impl Iterator<Item = &Technology> {
+        self.components()
+            .flat_map(|component| component.technologies.iter())
+    }
+
+    pub fn technologies_mut(&mut self) -> impl Iterator<Item = &mut Technology> {
+        technologies_mut(&mut self.hosts, &mut self.ports)
+    }
+}
+
+pub fn technologies_mut<'a>(
+    hosts: &'a mut [HostReport],
+    ports: &'a mut [AddressReport],
+) -> impl Iterator<Item = &'a mut Technology> {
+    hosts
+        .iter_mut()
+        .flat_map(|host| host.technologies.iter_mut())
+        .chain(
+            ports
+                .iter_mut()
+                .flat_map(|address| address.services.iter_mut())
+                .flat_map(|service| service.technologies.iter_mut()),
+        )
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AddressReport {
+    #[serde(deserialize_with = "crate::sanitize::clean_string")]
+    pub address: String,
+    #[serde(default)]
+    pub names: Vec<SafeText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<SafeText>,
+    pub ports_checked: usize,
+    pub closed: usize,
+    pub unanswered: usize,
+    #[serde(default)]
+    pub answers_everywhere: bool,
+    #[serde(default)]
+    pub services: Vec<ServiceReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceReport {
+    pub endpoint: SafeText,
+    pub host: SafeText,
+    pub port: u16,
+    #[serde(deserialize_with = "crate::sanitize::clean_string")]
+    pub service: String,
+    pub confirmed: bool,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub greeting: Option<SafeText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remark: Option<SafeText>,
+    #[serde(default)]
+    pub web: Vec<SafeText>,
+    #[serde(default)]
+    pub technologies: Vec<Technology>,
+    #[serde(default)]
+    pub posture: Vec<PostureFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsSummary>,
+}
+
+impl ServiceReport {
+    pub fn component(&self) -> Component<'_> {
+        Component {
+            host: Cow::Owned(format!("{}:{}", bracketed(self.host.as_str()), self.port)),
+            location: self.endpoint.as_str(),
+            technologies: &self.technologies,
+            posture: &self.posture,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +157,10 @@ pub struct SettingsSummary {
     pub content_discovery: bool,
     pub exposure_checks: bool,
     pub takeover_checks: bool,
+    #[serde(deserialize_with = "crate::sanitize::clean_string", default)]
+    pub ports: String,
+    #[serde(default)]
+    pub port_connections_per_second: u32,
     pub online_intel: bool,
     pub content_wordlist_entries: usize,
     pub subdomain_wordlist_entries: usize,
@@ -190,6 +298,31 @@ pub struct HostReport {
     pub favicon_hash: Option<i32>,
     pub stats: HostStats,
     pub notes: Vec<Note>,
+}
+
+impl HostReport {
+    pub fn component(&self) -> Component<'_> {
+        Component {
+            host: self.label(),
+            location: self.origin.as_str(),
+            technologies: &self.technologies,
+            posture: &self.posture,
+        }
+    }
+
+    pub fn other_port(&self) -> Option<u16> {
+        Url::parse(self.origin.as_str())
+            .ok()
+            .and_then(|url| url.port_or_known_default())
+            .filter(|port| !matches!(port, 80 | 443))
+    }
+
+    pub fn label(&self) -> Cow<'_, str> {
+        let host = self.host.as_str();
+        self.other_port().map_or(Cow::Borrowed(host), |port| {
+            Cow::Owned(format!("{}:{port}", bracketed(host)))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -476,6 +609,8 @@ pub struct Summary {
     pub subdomains_resolved: usize,
     pub takeover_candidates: usize,
     pub live_hosts: usize,
+    #[serde(default)]
+    pub open_ports: usize,
     pub content_records: usize,
     pub technologies: usize,
     pub versions_identified: usize,

@@ -10,6 +10,7 @@ use url::Url;
 use crate::cli::{OutputArgs, Profile, ScanArgs};
 use crate::fsio;
 use crate::messages;
+use crate::ports::list as ports;
 
 const CONFIG_FILE_LIMIT: u64 = 64 * 1024;
 const DNS_PORT: u16 = 53;
@@ -27,6 +28,7 @@ pub const DEFAULT_MAX_REQUESTS_PER_HOST: usize = 2_000;
 pub const DEFAULT_MAX_MINUTES_PER_HOST: u64 = 10;
 
 const MAX_REQUESTS_PER_SECOND: u32 = 1_000;
+const PORT_CONNECTIONS_PER_REQUEST: u32 = 10;
 const MAX_HOST_CONCURRENCY: usize = 64;
 const MAX_DEPTH_LIMIT: usize = 8;
 const MAX_PARALLEL_HOSTS: usize = 16;
@@ -93,6 +95,7 @@ struct FileConfig {
 #[serde(deny_unknown_fields)]
 struct FileScan {
     rate: Option<u32>,
+    port_rate: Option<u32>,
     concurrency: Option<usize>,
     parallel_hosts: Option<usize>,
     max_hosts: Option<usize>,
@@ -341,6 +344,7 @@ pub struct Settings {
     pub target_limits: NetLimits,
     pub source_limits: NetLimits,
     pub throttle: ThrottleSettings,
+    pub port_rate: Option<u32>,
     pub content: ContentSettings,
     pub subdomains: SubdomainSettings,
     pub sources: SourceEndpoints,
@@ -353,6 +357,7 @@ pub struct Settings {
 pub struct ScanPlan {
     pub skip_subdomains: bool,
     pub skip_passive: bool,
+    pub ports: Vec<u16>,
     pub skip_content: bool,
     pub skip_exposure: bool,
     pub skip_takeover: bool,
@@ -364,6 +369,16 @@ pub struct ScanPlan {
     pub resume: Option<PathBuf>,
     pub outputs: ReportOutputs,
     pub events: Option<crate::output::EventSink>,
+}
+
+impl ScanPlan {
+    pub fn include_port(&mut self, port: Option<u16>) {
+        if let Some(port) = port.filter(|_| !self.ports.is_empty())
+            && let Err(index) = self.ports.binary_search(&port)
+        {
+            self.ports.insert(index, port);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -560,6 +575,11 @@ impl Settings {
             target_limits: NetLimits::for_targets(),
             source_limits: NetLimits::for_sources(),
             throttle,
+            port_rate: file
+                .scan
+                .port_rate
+                .map(|rate| bounded("scan.port_rate", rate, 1, MAX_REQUESTS_PER_SECOND))
+                .transpose()?,
             content,
             subdomains: SubdomainSettings::defaults(),
             sources: SourceEndpoints::from_file(&file.sources)?,
@@ -619,6 +639,15 @@ impl Settings {
         }
     }
 
+    pub fn port_connections_per_second(&self) -> u32 {
+        self.port_rate.unwrap_or_else(|| {
+            self.throttle
+                .requests_per_second
+                .saturating_mul(PORT_CONNECTIONS_PER_REQUEST)
+                .min(MAX_REQUESTS_PER_SECOND)
+        })
+    }
+
     pub fn apply_scan_args(&mut self, args: &ScanArgs) -> Result<ScanPlan, ConfigError> {
         if let Some(profile) = args.profile {
             self.apply_profile(profile);
@@ -631,6 +660,9 @@ impl Settings {
         if let Some(rate) = args.rate {
             self.throttle.requests_per_second =
                 bounded("--rate", rate, 1, MAX_REQUESTS_PER_SECOND)?;
+        }
+        if let Some(rate) = args.port_rate {
+            self.port_rate = Some(bounded("--port-rate", rate, 1, MAX_REQUESTS_PER_SECOND)?);
         }
         if let Some(concurrency) = args.concurrency {
             self.throttle.max_concurrency =
@@ -653,6 +685,15 @@ impl Settings {
             self.parallel_hosts = bounded("--parallel-hosts", parallel, 1, MAX_PARALLEL_HOSTS)?;
         }
         self.content.max_urls = self.content.max_urls.max(self.content.max_requests);
+        let ports = match &args.ports {
+            _ if args.no_ports => Vec::new(),
+            Some(spec) => ports::parse(spec).map_err(|detail| ConfigError::InvalidValue {
+                field: "--ports",
+                detail,
+            })?,
+            None if args.profile == Some(Profile::Deep) => ports::extended(),
+            None => ports::common(),
+        };
         let stem = format!(
             "findjector-{}",
             crate::sanitize::safe_file_component(args.target.as_deref().unwrap_or_default())
@@ -661,6 +702,7 @@ impl Settings {
         Ok(ScanPlan {
             skip_subdomains: args.no_subdomains,
             skip_passive: args.no_passive,
+            ports,
             skip_content: args.no_content,
             skip_exposure: args.no_exposure,
             skip_takeover: args.no_takeover,
@@ -704,6 +746,50 @@ mod tests {
         assert_eq!(parse_resolver("1.1.1.1").unwrap().port(), 53);
         assert_eq!(parse_resolver("127.0.0.1:5353").unwrap().port(), 5353);
         assert!(parse_resolver("dns.example.com").is_err());
+    }
+
+    #[test]
+    fn the_port_rate_follows_the_request_rate_unless_it_is_set() {
+        let rate = |request: Option<u32>, port: Option<u32>| {
+            let mut args = ScanArgs::new("example.com");
+            (args.rate, args.port_rate) = (request, port);
+            let mut settings = Settings::load(None).unwrap();
+            settings.port_rate = None;
+            settings.throttle.requests_per_second = DEFAULT_REQUESTS_PER_SECOND;
+            settings
+                .apply_scan_args(&args)
+                .map(|_| settings.port_connections_per_second())
+        };
+        assert_eq!(rate(None, None).unwrap(), 100);
+        assert_eq!(rate(Some(2), None).unwrap(), 20);
+        assert_eq!(rate(Some(900), None).unwrap(), 1_000);
+        assert_eq!(rate(Some(2), Some(500)).unwrap(), 500);
+        assert!(rate(None, Some(0)).is_err());
+        assert!(rate(None, Some(1_001)).is_err());
+    }
+
+    #[test]
+    fn the_port_list_follows_the_arguments_and_the_target() {
+        let plan = |change: fn(&mut ScanArgs)| {
+            let mut args = ScanArgs::new("example.com");
+            change(&mut args);
+            Settings::load(None).unwrap().apply_scan_args(&args)
+        };
+        let common = plan(|_| {}).unwrap().ports;
+        assert!(common.contains(&22) && !common.contains(&7));
+        let deep = plan(|args| args.profile = Some(Profile::Deep)).unwrap();
+        assert!(deep.ports.contains(&7) && deep.ports.len() > common.len());
+        let mut listed = plan(|args| args.ports = Some("22,80".to_owned())).unwrap();
+        listed.include_port(Some(80));
+        listed.include_port(None);
+        assert_eq!(listed.ports, [22, 80]);
+        listed.include_port(Some(8080));
+        listed.include_port(Some(25));
+        assert_eq!(listed.ports, [22, 25, 80, 8080]);
+        let mut none = plan(|args| args.no_ports = true).unwrap();
+        none.include_port(Some(8080));
+        assert!(none.ports.is_empty());
+        assert!(plan(|args| args.ports = Some("x".to_owned())).is_err());
     }
 
     #[test]

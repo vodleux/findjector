@@ -14,6 +14,7 @@ pub mod markup;
 pub mod messages;
 pub mod net;
 pub mod output;
+pub mod ports;
 pub mod posture;
 pub mod recheck;
 pub mod report;

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0 (2026-12-25)
+
+### Added
+- Port check. Every scan connects to about 110 common TCP ports on the target's addresses, without root and without other tools. A service is named by what it answers, also on an unusual port. `--ports` takes another list or `all` for every port, `--port-rate` sets the pace, `--no-ports` skips the check, and `--profile deep` adds every port up to 1024.
+- Versions of OpenSSH, Dropbear, vsftpd, ProFTPD, FileZilla Server, Exim, Sendmail, Cyrus IMAP, MySQL, MariaDB, Percona Server, Redis, Valkey, Memcached, MongoDB, RabbitMQ, ActiveMQ and ZooKeeper are read from their greetings and matched against CVEs. SSH and MySQL greetings on Debian and Ubuntu name the exact package, so CVEs that the installed package already fixes are ruled out.
+- Websites on other ports are scanned like the rest. A port that shows the same site as another one is named but not scanned twice.
+- Posture findings for services that answer without a login (Redis, Memcached, VNC, ZooKeeper), for databases, Remote Desktop, SMB, VNC and Telnet reachable from the network, and for SSH servers that still offer protocol 1.
+- Exposure checks for Docker, Elasticsearch, Kubernetes node, Jupyter, CouchDB, Consul, Solr and Prometheus APIs that answer without a login.
+- `ports` in the JSON report, an "Open ports" table, `port` and `address` rows in CSV, `ports` events in JSON Lines, and opened or closed ports in `findjector diff`.
+- `greeting` rules, several names in `source_package` and `hosted` in fingerprint rules.
+
+### Changed
+- Addresses that belong to a CDN, a website builder or an app platform, or that are only reached through an alias of another party's name, are not port checked, and the report says why.
+- `findjector diff --fail-on-new` counts newly opened ports.
+- A CVE that NVD lists only together with another operating system is ruled out when the banner names Debian or Ubuntu.
+- Findings on a site with its own port show that port next to the host name.
+
+### Fixed
+- Certificate errors were reported as connection errors and tried a second time.
+
 ## 0.4.0 (2026-12-25)
 
 ### Added

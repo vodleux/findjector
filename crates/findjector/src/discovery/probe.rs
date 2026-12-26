@@ -4,9 +4,12 @@ use url::{Host, Url};
 
 use crate::discovery::urls;
 use crate::messages;
-use crate::net::{HttpClient, HttpResponse, RedirectStop, RedirectTrail};
+use crate::net::{Headers, HttpClient, HttpResponse, NetError, RedirectStop, RedirectTrail};
 use crate::sanitize;
-use crate::scope::Target;
+use crate::scope::{Scheme, Target};
+
+const WRONG_SCHEME_STATUSES: [u16; 3] = [400, 497, 426];
+const WRONG_SCHEME_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct LiveOrigin {
@@ -21,6 +24,15 @@ pub struct ProbeOutcome {
     pub live: Vec<LiveOrigin>,
     pub errors: Vec<String>,
     pub referenced: BTreeSet<String>,
+    pub answered: Vec<(String, Headers)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum PortAnswer {
+    Site(Box<LiveOrigin>),
+    Untrusted,
+    TlsOnly,
+    Nothing,
 }
 
 fn origin_of(url: &Url) -> Option<Url> {
@@ -68,6 +80,17 @@ pub async fn probe_host(client: &HttpClient, target: &Target, host: &str) -> Pro
                 continue;
             }
         };
+        outcome.answered.extend(
+            trail
+                .passed
+                .iter()
+                .map(|(url, headers)| (url, headers))
+                .chain([(&trail.response.url, &trail.response.headers)])
+                .filter_map(|(url, headers)| {
+                    url.host_str()
+                        .map(|name| (name.to_ascii_lowercase(), headers.clone()))
+                }),
+        );
         for hop in &trail.hops {
             if let Some(Host::Domain(name)) = hop.host() {
                 let lowered = name.to_ascii_lowercase();
@@ -95,6 +118,59 @@ pub async fn probe_host(client: &HttpClient, target: &Target, host: &str) -> Pro
         });
     }
     outcome
+}
+
+fn wants_tls(response: &HttpResponse) -> bool {
+    if !WRONG_SCHEME_STATUSES.contains(&response.status) {
+        return false;
+    }
+    let end = response.body.len().min(WRONG_SCHEME_BYTES);
+    let text = String::from_utf8_lossy(response.body.get(..end).unwrap_or_default());
+    let text = text.to_ascii_lowercase();
+    text.contains("https") || text.contains("ssl-enabled") || text.contains("tls")
+}
+
+pub async fn probe_port(client: &HttpClient, host: &str, port: u16, tls_first: bool) -> PortAnswer {
+    let order = if tls_first {
+        [Scheme::Https, Scheme::Http]
+    } else {
+        [Scheme::Http, Scheme::Https]
+    };
+    let mut fallback = None;
+    let mut needs_tls = false;
+    for scheme in order {
+        let Some(origin) = scheme.origin(host, port) else {
+            continue;
+        };
+        let trail = match client.get_following(&origin).await {
+            Ok(trail) => trail,
+            Err(NetError::Certificate(_)) => return PortAnswer::Untrusted,
+            Err(NetError::Cancelled | NetError::Timeout) => break,
+            Err(_) => continue,
+        };
+        let refused =
+            scheme == Scheme::Http && trail.passed.is_empty() && wants_tls(&trail.response);
+        let same_endpoint = |url: &Url| {
+            url.host_str() == origin.host_str() && url.port_or_known_default() == Some(port)
+        };
+        let landing_origin = origin_of(&trail.response.url).filter(same_endpoint);
+        let site = PortAnswer::Site(Box::new(LiveOrigin {
+            origin: landing_origin.unwrap_or(origin),
+            host: host.to_owned(),
+            redirect_note: redirect_note(&trail),
+            landing: trail.response,
+        }));
+        if !refused {
+            return site;
+        }
+        needs_tls = tls_first;
+        fallback = Some(site);
+    }
+    match fallback {
+        Some(_) if needs_tls => PortAnswer::TlsOnly,
+        Some(site) => site,
+        None => PortAnswer::Nothing,
+    }
 }
 
 #[cfg(test)]

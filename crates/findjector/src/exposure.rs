@@ -280,6 +280,74 @@ fn manifest(body: &[u8], path: &str) -> Option<String> {
     has_dependencies.then(|| messages::evidence_manifest(path))
 }
 
+fn json_text(body: &[u8], start: char) -> Option<String> {
+    let text: String = text_of(body)
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    text.starts_with(start).then_some(text)
+}
+
+fn has_all(text: &str, marks: &[&str]) -> bool {
+    marks.iter().all(|mark| text.contains(mark))
+}
+
+fn docker_api(body: &[u8], _: &str) -> Option<String> {
+    let text = json_text(body, '{')?;
+    has_all(&text, &["\"ApiVersion\":", "\"MinAPIVersion\":"])
+        .then(|| messages::EVIDENCE_DOCKER_API.to_owned())
+}
+
+fn search_cluster(body: &[u8], _: &str) -> Option<String> {
+    let text = json_text(body, '{')?;
+    has_all(
+        &text,
+        &["\"cluster_name\":", "\"number_of_nodes\":", "\"status\":"],
+    )
+    .then(|| messages::EVIDENCE_SEARCH_CLUSTER.to_owned())
+}
+
+fn kubelet(body: &[u8], _: &str) -> Option<String> {
+    let text = json_text(body, '{')?;
+    has_all(&text, &["\"kind\":\"PodList\"", "\"items\":"])
+        .then(|| messages::EVIDENCE_KUBELET.to_owned())
+}
+
+fn consul_agent(body: &[u8], _: &str) -> Option<String> {
+    let text = json_text(body, '{')?;
+    has_all(&text, &["\"Config\":", "\"Datacenter\":", "\"NodeName\":"])
+        .then(|| messages::EVIDENCE_CONSUL.to_owned())
+}
+
+fn couchdb(body: &[u8], _: &str) -> Option<String> {
+    let text = json_text(body, '[')?;
+    ["\"_users\"", "\"_replicator\""]
+        .iter()
+        .any(|name| text.contains(name))
+        .then(|| messages::EVIDENCE_COUCHDB.to_owned())
+}
+
+fn solr_admin(body: &[u8], _: &str) -> Option<String> {
+    let text = json_text(body, '{')?;
+    has_all(&text, &["\"solr-spec-version\":", "\"responseHeader\":"])
+        .then(|| messages::EVIDENCE_SOLR.to_owned())
+}
+
+fn prometheus_config(body: &[u8], _: &str) -> Option<String> {
+    let text = json_text(body, '{')?;
+    has_all(&text, &["\"status\":\"success\"", "\"yaml\":\""])
+        .then(|| messages::EVIDENCE_PROMETHEUS.to_owned())
+}
+
+fn jupyter(body: &[u8], _: &str) -> Option<String> {
+    let text = json_text(body, '{')?;
+    has_all(
+        &text,
+        &["\"type\":\"directory\"", "\"content\":", "\"writable\":"],
+    )
+    .then(|| messages::EVIDENCE_JUPYTER.to_owned())
+}
+
 const CHECKS: &[Check] = &[
     Check {
         id: "git-head",
@@ -482,6 +550,62 @@ const CHECKS: &[Check] = &[
         severity: Severity::Info,
         verify: manifest,
     },
+    Check {
+        id: "docker-api",
+        paths: &["/version"],
+        title: messages::EXPOSURE_DOCKER_API,
+        severity: Severity::High,
+        verify: docker_api,
+    },
+    Check {
+        id: "search-cluster",
+        paths: &["/_cluster/health"],
+        title: messages::EXPOSURE_SEARCH_CLUSTER,
+        severity: Severity::High,
+        verify: search_cluster,
+    },
+    Check {
+        id: "kubelet",
+        paths: &["/pods"],
+        title: messages::EXPOSURE_KUBELET,
+        severity: Severity::High,
+        verify: kubelet,
+    },
+    Check {
+        id: "jupyter",
+        paths: &["/api/contents"],
+        title: messages::EXPOSURE_JUPYTER,
+        severity: Severity::High,
+        verify: jupyter,
+    },
+    Check {
+        id: "couchdb",
+        paths: &["/_all_dbs"],
+        title: messages::EXPOSURE_COUCHDB,
+        severity: Severity::High,
+        verify: couchdb,
+    },
+    Check {
+        id: "consul-agent",
+        paths: &["/v1/agent/self"],
+        title: messages::EXPOSURE_CONSUL,
+        severity: Severity::Medium,
+        verify: consul_agent,
+    },
+    Check {
+        id: "solr-admin",
+        paths: &["/solr/admin/info/system?wt=json"],
+        title: messages::EXPOSURE_SOLR,
+        severity: Severity::Medium,
+        verify: solr_admin,
+    },
+    Check {
+        id: "prometheus-config",
+        paths: &["/api/v1/status/config"],
+        title: messages::EXPOSURE_PROMETHEUS,
+        severity: Severity::Medium,
+        verify: prometheus_config,
+    },
 ];
 
 pub fn check_count() -> usize {
@@ -592,6 +716,27 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_json_never_confirms_an_open_api() {
+        for body in [
+            &b"{}"[..],
+            b"[]",
+            b"{\"version\":\"1.0\",\"status\":\"success\"}",
+            b"[\"users\",\"orders\"]",
+            b"{\"error\":\"Unauthorized\",\"kind\":\"Status\"}",
+        ] {
+            for check in CHECKS {
+                for path in check.paths {
+                    assert!(
+                        verify(check.id, path, &response(200, body)).is_none(),
+                        "{} {path}",
+                        check.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn error_statuses_never_confirm_an_exposure() {
         assert!(
             verify(
@@ -613,7 +758,15 @@ mod tests {
 
     #[test]
     fn real_artifacts_are_confirmed() {
-        let cases: [(&str, &str, &[u8]); 12] = [
+        let cases: [(&str, &str, &[u8]); 20] = [
+            ("docker-api", "/version", b"{\"Platform\":{\"Name\":\"\"},\"Version\":\"26.1\",\"ApiVersion\":\"1.45\",\"MinAPIVersion\":\"1.24\"}"),
+            ("search-cluster", "/_cluster/health", b"{\"cluster_name\":\"docs\",\"status\":\"green\",\"timed_out\":false,\"number_of_nodes\":1}"),
+            ("kubelet", "/pods", b"{\"kind\": \"PodList\", \"apiVersion\": \"v1\", \"items\": []}"),
+            ("jupyter", "/api/contents", b"{\"name\": \"\", \"path\": \"\", \"writable\": true, \"content\": [], \"type\": \"directory\"}"),
+            ("couchdb", "/_all_dbs", b"[\"_replicator\",\"_users\",\"shop\"]"),
+            ("consul-agent", "/v1/agent/self", b"{\"Config\":{\"Datacenter\":\"dc1\",\"NodeName\":\"n1\"},\"Member\":{}}"),
+            ("solr-admin", "/solr/admin/info/system?wt=json", b"{\"responseHeader\":{\"status\":0},\"lucene\":{\"solr-spec-version\":\"8.11.1\"}}"),
+            ("prometheus-config", "/api/v1/status/config", b"{\"status\":\"success\",\"data\":{\"yaml\":\"global:\\n\"}}"),
             ("git-head", "/.git/HEAD", b"ref: refs/heads/main\n"),
             ("git-config", "/.git/config", b"[core]\n\trepositoryformatversion = 0\n"),
             ("env-file", "/.env", b"APP_KEY=base64:abc\nDB_PASSWORD=hunter2\n"),

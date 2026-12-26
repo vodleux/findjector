@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use serde::Serialize;
 
 use crate::messages;
+use crate::ports::list;
 use crate::sanitize::escape_markdown as md;
 
 use super::model::ScanReport;
@@ -41,6 +42,7 @@ pub struct ReportDiff {
     pub after_target: String,
     pub subdomains: Change,
     pub live_hosts: Change,
+    pub ports: Change,
     pub content: Change,
     pub technologies: Change,
     pub version_changes: Vec<VersionChange>,
@@ -58,11 +60,13 @@ impl ReportDiff {
             || !self.exposures.added.is_empty()
             || !self.posture.added.is_empty()
             || !self.takeovers.added.is_empty()
+            || !self.ports.added.is_empty()
     }
 
     pub fn is_empty(&self) -> bool {
         self.subdomains.is_empty()
             && self.live_hosts.is_empty()
+            && self.ports.is_empty()
             && self.content.is_empty()
             && self.technologies.is_empty()
             && self.version_changes.is_empty()
@@ -119,13 +123,21 @@ fn facts(report: &ScanReport) -> Facts {
     };
     for host in &report.hosts {
         let origin = host.origin.as_str().to_owned();
-        facts.hosts.insert(origin.clone());
+        facts.hosts.insert(origin);
+        for exposure in &host.exposures {
+            facts
+                .exposures
+                .insert(format!("{} {}", exposure.check, exposure.url.as_str()));
+        }
         for record in &host.content {
             facts
                 .content
                 .insert(format!("{} {}", record.status, record.url.as_str()));
         }
-        for technology in &host.technologies {
+    }
+    for component in report.components() {
+        let origin = component.location.to_owned();
+        for technology in component.technologies {
             facts
                 .technologies
                 .insert(format!("{origin} {}", technology.name));
@@ -144,18 +156,29 @@ fn facts(report: &ScanReport) -> Facts {
                 facts.cves.insert(entry);
             }
         }
-        for exposure in &host.exposures {
-            facts
-                .exposures
-                .insert(format!("{} {}", exposure.check, exposure.url.as_str()));
-        }
-        for finding in &host.posture {
+        for finding in component.posture {
             facts
                 .posture
                 .insert(format!("{} {}", finding.check, finding.url.as_str()));
         }
     }
     facts
+}
+
+fn open_ports(report: &ScanReport, other: &ScanReport) -> BTreeSet<String> {
+    let checked = list::parse(&other.settings.ports).unwrap_or_default();
+    report
+        .services()
+        .filter(|service| checked.binary_search(&service.port).is_ok())
+        .map(|service| {
+            format!(
+                "{}:{} {}",
+                service.host.as_str(),
+                service.port,
+                service.service
+            )
+        })
+        .collect()
 }
 
 fn joined(versions: &BTreeSet<String>) -> String {
@@ -187,6 +210,7 @@ pub fn compare(before: &ScanReport, after: &ScanReport) -> ReportDiff {
         after_target: after.target.as_str().to_owned(),
         subdomains: Change::between(&old.subdomains, &new.subdomains),
         live_hosts: Change::between(&old.hosts, &new.hosts),
+        ports: Change::between(&open_ports(before, after), &open_ports(after, before)),
         content: Change::between(&old.content, &new.content),
         technologies: Change::between(&old.technologies, &new.technologies),
         version_changes,
@@ -231,6 +255,7 @@ pub fn render_markdown(diff: &ReportDiff) -> String {
     }
     section(&mut out, messages::REPORT_SUBDOMAINS, &diff.subdomains);
     section(&mut out, messages::REPORT_LIVE_HOSTS, &diff.live_hosts);
+    section(&mut out, messages::REPORT_OPEN_PORTS, &diff.ports);
     section(&mut out, messages::REPORT_CVE_FINDINGS, &diff.cves);
     if !diff.newly_exploited.is_empty() {
         let _ = write!(out, "\n## {}\n\n", messages::REPORT_NEWLY_EXPLOITED);
@@ -328,5 +353,32 @@ mod tests {
         assert_eq!(changes.version_changes.len(), 1);
         assert_eq!(changes.version_changes[0].before, "7.4.3, 8.2.1");
         assert_eq!(changes.version_changes[0].after, "8.2.1");
+    }
+
+    #[test]
+    fn only_ports_checked_in_both_reports_are_compared() {
+        let before = fixtures::report_with_services();
+        let mut after = before.clone();
+        assert!(compare(&before, &after).is_empty());
+        after.ports[0].services.remove(0);
+        assert_eq!(
+            compare(&before, &after).ports.removed,
+            ["target.test:22 ssh"]
+        );
+        after.settings.ports = "6379,8009".to_owned();
+        assert!(compare(&before, &after).ports.is_empty());
+        after.settings.ports = String::new();
+        after.ports.clear();
+        assert!(compare(&before, &after).ports.is_empty());
+        assert!(compare(&after, &before).ports.is_empty());
+        let text = render_markdown(&compare(&fixtures::report_with_services(), &{
+            let mut opened = fixtures::report_with_services();
+            opened.ports[0].services[2].service = "http".to_owned();
+            opened
+        }));
+        assert!(
+            text.contains("Open ports") && text.contains("target.test:8009 http"),
+            "{text}"
+        );
     }
 }

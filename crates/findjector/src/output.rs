@@ -51,6 +51,7 @@ struct Stage {
     total: usize,
     done: usize,
     active: BTreeSet<String>,
+    ports: Option<(Arc<AtomicU64>, usize)>,
 }
 
 #[derive(Debug)]
@@ -116,8 +117,15 @@ impl Live {
             .copied()
             .unwrap_or("·");
         let head = format!("{frame} {}  ", stage.label);
+        let ports = stage.ports.as_ref().map(|(checked, total)| {
+            let checked = usize::try_from(checked.load(Ordering::Relaxed)).unwrap_or(*total);
+            (checked.min(*total), *total)
+        });
         let (bar_done, bar_left, counter) = if stage.total > 0 {
-            let filled = progress_cells(stage.done, stage.total);
+            let filled = match &ports {
+                Some((checked, total)) => progress_cells(*checked, *total),
+                None => progress_cells(stage.done, stage.total),
+            };
             (
                 "█".repeat(filled),
                 "░".repeat(BAR_CELLS.saturating_sub(filled)),
@@ -143,13 +151,20 @@ impl Live {
             names.join(", ")
         };
         let elapsed = format!("  {}", elapsed_text(stage.started.elapsed()));
-        let requests = state
-            .requests
-            .as_ref()
-            .map(|counter| counter.load(Ordering::Relaxed))
-            .filter(|sent| *sent > 0)
-            .map(|sent| format!("  {}", messages::live_requests(&group_digits(sent))))
-            .unwrap_or_default();
+        let grouped = |count: usize| group_digits(u64::try_from(count).unwrap_or(u64::MAX));
+        let requests = match ports {
+            Some((checked, total)) => {
+                Some(messages::live_ports(&grouped(checked), &grouped(total)))
+            }
+            None => state
+                .requests
+                .as_ref()
+                .map(|counter| counter.load(Ordering::Relaxed))
+                .filter(|sent| *sent > 0)
+                .map(|sent| messages::live_requests(&group_digits(sent))),
+        }
+        .map(|text| format!("  {text}"))
+        .unwrap_or_default();
         let limit = state.width.saturating_sub(1);
         let width_of = |parts: &[&str]| {
             parts
@@ -351,6 +366,7 @@ impl Console {
                 total: 0,
                 done: 0,
                 active: BTreeSet::new(),
+                ports: None,
             });
             let mut stderr = io::stderr().lock();
             Live::draw(&mut state, self.colour, &mut stderr);
@@ -363,6 +379,15 @@ impl Console {
             let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(stage) = state.stage.as_mut() {
                 stage.total = stage.total.saturating_add(count);
+            }
+        }
+    }
+
+    pub fn count_ports(&self, checked: Arc<AtomicU64>, total: usize) {
+        if let Some(live) = &self.live {
+            let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(stage) = state.stage.as_mut() {
+                stage.ports = Some((checked, total));
             }
         }
     }
@@ -552,6 +577,7 @@ mod tests {
                 .iter()
                 .map(|name| (*name).to_owned())
                 .collect(),
+                ports: None,
             }),
             drawn: false,
             frame: 4,
@@ -570,5 +596,28 @@ mod tests {
         assert!(display_width(&line) < 120, "{line}");
         assert!(line.contains("1,284 requests"), "{line}");
         assert!(line.contains("autodiscover.vodleux.com"), "{line}");
+    }
+
+    #[test]
+    fn the_port_check_counts_ports_instead_of_requests() {
+        let state = LiveState {
+            stage: Some(Stage {
+                label: "Checking ports".to_owned(),
+                detail: String::new(),
+                started: Instant::now(),
+                total: 1,
+                done: 0,
+                active: BTreeSet::from(["192.0.2.1".to_owned()]),
+                ports: Some((Arc::new(AtomicU64::new(32_768)), 65_535)),
+            }),
+            drawn: false,
+            frame: 0,
+            width: 100,
+            requests: Some(Arc::new(AtomicU64::new(5))),
+        };
+        let line = Live::status_line(&state, false).unwrap();
+        assert!(line.contains("32,768/65,535 ports"), "{line}");
+        assert!(!line.contains("requests"), "{line}");
+        assert_eq!(line.matches('█').count(), BAR_CELLS / 2, "{line}");
     }
 }

@@ -230,6 +230,7 @@ pattern = 'index\.php\?route=(?:common|product|checkout)/'
 id = "shopify"
 name = "Shopify"
 category = "ecommerce"
+hosted = true
 
 [[rule]]
 product = "shopify"
@@ -246,6 +247,7 @@ pattern = '//cdn\.shopify\.com/s/'
 id = "wix"
 name = "Wix"
 category = "site_builder"
+hosted = true
 
 [[rule]]
 product = "wix"
@@ -257,6 +259,13 @@ pattern = '.'
 id = "squarespace"
 name = "Squarespace"
 category = "site_builder"
+hosted = true
+
+[[rule]]
+product = "squarespace"
+kind = "header"
+key = "server"
+pattern = '^Squarespace$'
 
 [[rule]]
 product = "squarespace"

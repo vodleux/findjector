@@ -83,3 +83,10 @@ path = "fuzz_targets/report_json.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "greetings"
+path = "fuzz_targets/greetings.rs"
+test = false
+doc = false
+bench = false

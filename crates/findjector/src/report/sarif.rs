@@ -58,9 +58,9 @@ fn vulnerability_rule(finding: &CveFinding) -> Value {
 pub fn build(report: &ScanReport) -> Value {
     let mut rules: BTreeMap<String, Value> = BTreeMap::new();
     let mut results: Vec<Value> = Vec::new();
-    for host in &report.hosts {
-        let origin = host.origin.as_str();
-        for technology in &host.technologies {
+    for component in report.components() {
+        let origin = component.location;
+        for technology in component.technologies {
             let version = technology
                 .version
                 .as_ref()
@@ -114,6 +114,20 @@ pub fn build(report: &ScanReport) -> Value {
                 }));
             }
         }
+        for finding in component.posture {
+            let rule_id = format!("posture/{}", finding.check);
+            rules.entry(rule_id.clone()).or_insert_with(
+                || json!({ "id": rule_id, "shortDescription": { "text": finding.title } }),
+            );
+            results.push(json!({
+                "ruleId": rule_id,
+                "level": level_for_severity(finding.severity),
+                "message": { "text": format!("{}: {}", finding.title, finding.evidence.as_str()) },
+                "locations": location(finding.url.as_str()),
+            }));
+        }
+    }
+    for host in &report.hosts {
         for exposure in &host.exposures {
             let rule_id = format!("exposure/{}", exposure.check);
             rules.entry(rule_id.clone()).or_insert_with(
@@ -124,18 +138,6 @@ pub fn build(report: &ScanReport) -> Value {
                 "level": level_for_severity(exposure.severity),
                 "message": { "text": format!("{}: {}", exposure.title, exposure.evidence.as_str()) },
                 "locations": location(exposure.url.as_str()),
-            }));
-        }
-        for finding in &host.posture {
-            let rule_id = format!("posture/{}", finding.check);
-            rules.entry(rule_id.clone()).or_insert_with(
-                || json!({ "id": rule_id, "shortDescription": { "text": finding.title } }),
-            );
-            results.push(json!({
-                "ruleId": rule_id,
-                "level": level_for_severity(finding.severity),
-                "message": { "text": format!("{}: {}", finding.title, finding.evidence.as_str()) },
-                "locations": location(finding.url.as_str()),
             }));
         }
         for secret in &host.javascript.secrets {
@@ -191,7 +193,7 @@ mod tests {
 
     #[test]
     fn sarif_contains_rules_and_results_for_every_finding_type() {
-        let value = build(&fixtures::report());
+        let value = build(&fixtures::report_with_services());
         assert_eq!(value["version"], "2.1.0");
         let run = &value["runs"][0];
         let results = run["results"].as_array().unwrap();

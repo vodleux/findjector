@@ -9,7 +9,7 @@ use crate::fsio;
 use crate::intel::version::VersionScheme;
 use crate::messages;
 
-const BUILTIN: [(&str, &str); 6] = [
+const BUILTIN: [(&str, &str); 7] = [
     ("servers.toml", include_str!("../../rules/servers.toml")),
     ("cms.toml", include_str!("../../rules/cms.toml")),
     (
@@ -25,6 +25,7 @@ const BUILTIN: [(&str, &str); 6] = [
         include_str!("../../rules/applications.toml"),
     ),
     ("edge.toml", include_str!("../../rules/edge.toml")),
+    ("services.toml", include_str!("../../rules/services.toml")),
 ];
 
 const MAX_RULE_FILE_BYTES: u64 = 1024 * 1024;
@@ -37,6 +38,7 @@ const MAX_OSV_NAME_CHARS: usize = 128;
 const MAX_ID_CHARS: usize = 48;
 const MAX_KEY_CHARS: usize = 64;
 const MAX_PROBE_PATH_CHARS: usize = 200;
+const MAX_SOURCE_PACKAGES: usize = 4;
 const REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 const REGEX_SET_SIZE_LIMIT: usize = 64 * 1024 * 1024;
 const MAX_VERSION_GROUP: usize = 9;
@@ -71,6 +73,7 @@ pub enum RuleKind {
     Script,
     Url,
     Javascript,
+    Greeting,
 }
 
 impl RuleKind {
@@ -83,6 +86,7 @@ impl RuleKind {
             Self::Script => "script_src",
             Self::Url => "url",
             Self::Javascript => "javascript",
+            Self::Greeting => "greeting",
         }
     }
 }
@@ -114,6 +118,25 @@ struct RuleFile {
     probe: Vec<ProbeDef>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(untagged)]
+enum Names {
+    #[default]
+    None,
+    One(String),
+    Several(Vec<String>),
+}
+
+impl Names {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::None => Vec::new(),
+            Self::One(name) => vec![name],
+            Self::Several(names) => names,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProductDef {
@@ -125,11 +148,14 @@ struct ProductDef {
     #[serde(default)]
     osv: Vec<String>,
     eol: Option<String>,
-    source_package: Option<String>,
+    #[serde(default)]
+    source_package: Names,
     #[serde(default)]
     scheme: SchemeDef,
     exact_components: Option<usize>,
     version_note: Option<String>,
+    #[serde(default)]
+    hosted: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,29 +187,36 @@ pub struct Product {
     pub cpes: Vec<(String, String)>,
     pub osv: Vec<(String, String)>,
     pub eol: Option<String>,
-    pub source_package: Option<String>,
+    pub source_packages: Vec<String>,
     pub scheme: VersionScheme,
     pub exact_components: usize,
     pub version_note: Option<String>,
+    pub hosted: bool,
+}
+
+fn fill_template(template: &str, version: &str) -> Option<String> {
+    let mut parts = version.split('.');
+    let mut number = || {
+        parts
+            .next()
+            .filter(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    let (major, minor) = (number(), number());
+    let mut name = template.to_owned();
+    for (mark, value) in [(MAJOR_MARK, major), (MINOR_MARK, minor)] {
+        if name.contains(mark) {
+            name = name.replace(mark, value?);
+        }
+    }
+    Some(name)
 }
 
 impl Product {
-    pub fn source_package(&self, version: &str) -> Option<String> {
-        let template = self.source_package.as_deref()?;
-        let mut parts = version.split('.');
-        let mut number = || {
-            parts
-                .next()
-                .filter(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-        };
-        let (major, minor) = (number(), number());
-        let mut name = template.to_owned();
-        for (mark, value) in [(MAJOR_MARK, major), (MINOR_MARK, minor)] {
-            if name.contains(mark) {
-                name = name.replace(mark, value?);
-            }
-        }
-        Some(name)
+    pub fn source_packages(&self, version: &str) -> Vec<String> {
+        self.source_packages
+            .iter()
+            .filter_map(|template| fill_template(template, version))
+            .collect()
     }
 
     pub fn is_exact_version(&self, version: &str) -> bool {
@@ -267,10 +300,18 @@ impl RuleSet {
         self.index.get(id).copied()
     }
 
-    pub fn header_rules(&self, name: &str) -> &[Rule] {
+    fn keyed_rules(&self, kind: RuleKind, key: &str) -> &[Rule] {
         self.keyed
-            .get(&(RuleKind::Header, name.to_ascii_lowercase()))
+            .get(&(kind, key.to_ascii_lowercase()))
             .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn header_rules(&self, name: &str) -> &[Rule] {
+        self.keyed_rules(RuleKind::Header, name)
+    }
+
+    pub fn greeting_rules(&self, service: &str) -> &[Rule] {
+        self.keyed_rules(RuleKind::Greeting, service)
     }
 
     pub fn rule_count(&self) -> usize {
@@ -451,8 +492,13 @@ impl Builder {
         {
             return Err(invalid(file, messages::rule_bad_id(slug)));
         }
-        if let Some(template) = &product.source_package
-            && !valid_source_package(template)
+        let source_packages = product.source_package.into_vec();
+        if source_packages.len() > MAX_SOURCE_PACKAGES {
+            return Err(invalid(file, messages::RULE_TOO_MANY_PACKAGES));
+        }
+        if let Some(template) = source_packages
+            .iter()
+            .find(|template| !valid_source_package(template))
         {
             return Err(invalid(file, messages::rule_bad_source_package(template)));
         }
@@ -478,10 +524,11 @@ impl Builder {
             cpes,
             osv,
             eol: product.eol,
-            source_package: product.source_package,
+            source_packages,
             scheme,
             exact_components,
             version_note: product.version_note,
+            hosted: product.hosted,
         });
         Ok(())
     }
@@ -513,14 +560,14 @@ impl Builder {
                 version: definition.version,
             };
             match (definition.kind, key) {
-                (RuleKind::Header, Some(name)) => {
-                    keyed
-                        .entry((RuleKind::Header, name))
-                        .or_default()
-                        .push(rule);
+                (kind @ (RuleKind::Header | RuleKind::Greeting), Some(name)) => {
+                    keyed.entry((kind, name)).or_default().push(rule);
                 }
                 (RuleKind::Header, None) => {
                     return Err(invalid(&file, messages::RULE_HEADER_NEEDS_KEY));
+                }
+                (RuleKind::Greeting, None) => {
+                    return Err(invalid(&file, messages::RULE_GREETING_NEEDS_KEY));
                 }
                 (kind, _) => {
                     let slot = match kind {
@@ -529,7 +576,7 @@ impl Builder {
                         RuleKind::Script => 2,
                         RuleKind::Url => 3,
                         RuleKind::Meta => 4,
-                        RuleKind::Cookie | RuleKind::Header => 5,
+                        RuleKind::Cookie | RuleKind::Header | RuleKind::Greeting => 5,
                     };
                     grouped.entry(slot).or_default().push(rule);
                 }
@@ -779,18 +826,21 @@ version = 1
             rules
                 .product(rules.find(id).unwrap())
                 .unwrap()
-                .source_package(version)
+                .source_packages(version)
+                .join(" ")
         };
-        assert_eq!(package("php", "8.1.2").as_deref(), Some("php8.1"));
-        assert_eq!(package("tomcat", "9.0.58").as_deref(), Some("tomcat9"));
-        assert_eq!(
-            package("apache_httpd", "2.4.52").as_deref(),
-            Some("apache2")
-        );
-        assert_eq!(package("openssl", "1.1.1f").as_deref(), Some("openssl"));
-        assert_eq!(package("php", "8"), None);
-        assert_eq!(package("php", "x.1"), None);
-        assert_eq!(package("iis", "10.0"), None);
+        for (id, version, expected) in [
+            ("php", "8.1.2", "php8.1"),
+            ("tomcat", "9.0.58", "tomcat9"),
+            ("apache_httpd", "2.4.52", "apache2"),
+            ("openssl", "1.1.1f", "openssl"),
+            ("mariadb", "10.6.18", "mariadb mariadb-10.6"),
+            ("php", "8", ""),
+            ("php", "x.1", ""),
+            ("iis", "10.0", ""),
+        ] {
+            assert_eq!(package(id, version), expected, "{id} {version}");
+        }
         for (template, valid) in [
             ("php{major}.{minor}", true),
             ("libapache2-mod-perl2", true),
@@ -805,5 +855,23 @@ version = 1
         let text = "[[product]]\nid = \"demo\"\nname = \"Demo\"\ncategory = \"cms\"\nsource_package = \"../x\"\n";
         let mut builder = Builder::new();
         assert!(builder.add_text("demo.toml", text).is_err());
+        let many = text.replace("\"../x\"", "[\"a1\", \"b1\", \"c1\", \"d1\", \"e1\"]");
+        assert!(Builder::new().add_text("demo.toml", &many).is_err());
+    }
+
+    #[test]
+    fn greeting_rules_need_the_name_of_a_service() {
+        let product = "[[product]]\nid = \"demo\"\nname = \"Demo\"\ncategory = \"cms\"\n";
+        let rule = "[[rule]]\nproduct = \"demo\"\nkind = \"greeting\"\npattern = 'x'\n";
+        let load = |text: String| {
+            let mut builder = Builder::new();
+            builder.add_text("demo.toml", &text)?;
+            builder.finish()
+        };
+        assert!(load(format!("{product}{rule}")).is_err());
+        let rules = load(format!("{product}{rule}key = \"SSH\"\n")).unwrap();
+        assert_eq!(rules.greeting_rules("ssh").len(), 1);
+        assert!(rules.greeting_rules("ftp").is_empty());
+        assert!(rules.header_rules("ssh").is_empty());
     }
 }

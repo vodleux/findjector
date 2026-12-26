@@ -93,19 +93,22 @@ fn cve_level(finding: &CveFinding) -> FailLevel {
 
 pub fn worst_level(report: &ScanReport) -> Option<FailLevel> {
     let mut levels: Vec<FailLevel> = Vec::new();
-    for host in &report.hosts {
-        for technology in &host.technologies {
+    for component in report.components() {
+        for technology in component.technologies {
             levels.extend(technology.findings.iter().map(cve_level));
         }
+        levels.extend(
+            component
+                .posture
+                .iter()
+                .filter_map(|finding| severity_level(finding.severity)),
+        );
+    }
+    for host in &report.hosts {
         levels.extend(
             host.exposures
                 .iter()
                 .filter_map(|exposure| severity_level(exposure.severity)),
-        );
-        levels.extend(
-            host.posture
-                .iter()
-                .filter_map(|finding| severity_level(finding.severity)),
         );
         if !host.javascript.secrets.is_empty() {
             levels.push(FailLevel::High);
@@ -194,6 +197,7 @@ pub fn compute_summary(report: &ScanReport) -> Summary {
             .count(),
         takeover_candidates: report.subdomains.takeovers.len(),
         live_hosts: report.hosts.len(),
+        open_ports: report.services().count(),
         ..Summary::default()
     };
     let mut edge = BTreeSet::new();
@@ -207,14 +211,18 @@ pub fn compute_summary(report: &ScanReport) -> Summary {
     for host in &report.hosts {
         summary.content_records = summary.content_records.saturating_add(host.content.len());
         summary.exposures = summary.exposures.saturating_add(host.exposures.len());
-        summary.posture_findings = summary.posture_findings.saturating_add(host.posture.len());
         summary.javascript_endpoints = summary
             .javascript_endpoints
             .saturating_add(host.javascript.endpoints.len());
         summary.javascript_secrets = summary
             .javascript_secrets
             .saturating_add(host.javascript.secrets.len());
-        for tech in &host.technologies {
+    }
+    for component in report.components() {
+        summary.posture_findings = summary
+            .posture_findings
+            .saturating_add(component.posture.len());
+        for tech in component.technologies {
             if matches!(tech.category.as_str(), "cdn" | "waf") {
                 edge.insert(tech.name.clone());
                 continue;
@@ -425,10 +433,74 @@ pub mod fixtures {
                     statement: "candidate".to_owned(),
                 }],
             },
+            ports: Vec::new(),
             hosts: vec![host],
             notes: vec![Note::warning("scan", hostile_text())],
             summary: Summary::default(),
         };
+        report.summary = super::compute_summary(&report);
+        report
+    }
+
+    pub fn report_with_services() -> ScanReport {
+        let hostile = SafeText::from_untrusted(hostile_text());
+        let mut report = report();
+        let mut technology = report.hosts[0].technologies[0].clone();
+        technology.name = "OpenSSH".to_owned();
+        technology.product = "openssh".to_owned();
+        technology.version = Some(SafeText::from_trusted("8.9p1"));
+        let tls = report.hosts[0].tls.clone();
+        let service = |port: u16, service: &str, confirmed: bool| ServiceReport {
+            endpoint: SafeText::from_trusted(&format!("{service}://target.test:{port}")),
+            host: SafeText::from_trusted("target.test"),
+            port,
+            service: service.to_owned(),
+            confirmed,
+            encrypted: false,
+            greeting: None,
+            remark: None,
+            web: Vec::new(),
+            technologies: Vec::new(),
+            posture: Vec::new(),
+            tls: None,
+        };
+        let address = AddressReport {
+            address: "203.0.113.5".to_owned(),
+            names: vec![SafeText::from_trusted("target.test"), hostile.clone()],
+            skipped: None,
+            ports_checked: 104,
+            closed: 100,
+            unanswered: 1,
+            answers_everywhere: false,
+            services: vec![
+                ServiceReport {
+                    greeting: Some(hostile.clone()),
+                    technologies: vec![technology],
+                    ..service(22, "ssh", true)
+                },
+                ServiceReport {
+                    remark: Some(hostile.clone()),
+                    tls,
+                    posture: vec![PostureFinding {
+                        check: "service-without-login".to_owned(),
+                        title: "Redis answers without a login".to_owned(),
+                        severity: Severity::High,
+                        url: SafeText::from_trusted("redis://target.test:6379"),
+                        evidence: hostile.clone(),
+                    }],
+                    ..service(6379, "redis", true)
+                },
+                service(8009, "ajp", false),
+            ],
+        };
+        let skipped = AddressReport {
+            address: "104.16.0.1".to_owned(),
+            names: vec![SafeText::from_trusted("cdn.target.test")],
+            skipped: Some(hostile),
+            ..AddressReport::default()
+        };
+        report.settings.ports = "22,6379,8009".to_owned();
+        report.ports = vec![address, skipped];
         report.summary = super::compute_summary(&report);
         report
     }
@@ -581,7 +653,7 @@ mod tests {
 
     #[test]
     fn every_text_field_is_cleaned_when_a_report_is_read_back() {
-        let report = fixtures::report();
+        let report = fixtures::report_with_services();
         let mut value: serde_json::Value =
             serde_json::from_str(&to_json(&report).unwrap()).unwrap();
         fn poison(value: &mut serde_json::Value, key: &str) {
@@ -624,7 +696,7 @@ mod tests {
 
     #[test]
     fn json_round_trips_and_resanitises() {
-        let report = fixtures::report();
+        let report = fixtures::report_with_services();
         let text = to_json(&report).unwrap();
         assert!(!text.contains('\u{1b}'));
         let parsed: ScanReport = serde_json::from_str(&text).unwrap();
@@ -633,5 +705,101 @@ mod tests {
         let reparsed: ScanReport = serde_json::from_str(&hostile).unwrap();
         let cve = &reparsed.hosts[0].technologies[0].findings[0].cve;
         assert!(!cve.as_str().contains('\u{1b}'));
+    }
+
+    #[test]
+    fn open_ports_reach_every_report_format() {
+        let report = fixtures::report_with_services();
+        assert_eq!(report.summary.open_ports, 3);
+        assert_eq!(
+            report.summary.technologies,
+            fixtures::report().summary.technologies + 1
+        );
+        assert_eq!(
+            report.summary.posture_findings,
+            report.hosts[0].posture.len() + 1
+        );
+        let markdown = markdown::render(&report);
+        let html = html::render(&report);
+        let table = String::from_utf8(csv::render(&report).unwrap()).unwrap();
+        let sarif = sarif::build(&report).to_string();
+        for (format, text) in [("markdown", &markdown), ("html", &html), ("csv", &table)] {
+            for expected in [
+                "6379",
+                "redis",
+                "ajp?",
+                "OpenSSH",
+                "203.0.113.5",
+                "not checked",
+            ] {
+                assert!(text.contains(expected), "{expected} missing from {format}");
+            }
+        }
+        for expected in ["ssh://target.test:22", "redis://target.test:6379"] {
+            assert!(
+                table.contains(expected) && sarif.contains(expected),
+                "{expected}"
+            );
+        }
+        let view = view::render(&report, 140, false).join("\n");
+        for expected in [
+            "Open ports",
+            "3 open",
+            "1 not checked",
+            "ajp?",
+            "did not identify",
+        ] {
+            assert!(view.contains(expected), "{expected}:\n{view}");
+        }
+    }
+
+    #[test]
+    fn service_names_show_encryption_and_doubt() {
+        let report = fixtures::report_with_services();
+        let mut service = report.ports[0].services[0].clone();
+        let mut name = |text: &str, encrypted: bool, confirmed: bool| {
+            text.clone_into(&mut service.service);
+            service.encrypted = encrypted;
+            service.confirmed = confirmed;
+            messages::view_service(&service)
+        };
+        assert_eq!(name("ssh", false, true), "ssh");
+        assert_eq!(name("imap", true, true), "imap/tls");
+        assert_eq!(name("imap", true, false), "imap/tls?");
+        assert_eq!(name("https", true, true), "https");
+        assert_eq!(name("ajp", false, false), "ajp?");
+        assert_eq!(name("unknown", false, false), "unknown");
+    }
+
+    #[test]
+    fn a_service_finding_decides_the_exit_level() {
+        let mut report = fixtures::report_with_services();
+        report.hosts.clear();
+        report.subdomains.takeovers.clear();
+        for technology in report.technologies_mut() {
+            technology.findings.clear();
+        }
+        assert_eq!(worst_level(&report), Some(FailLevel::High));
+        report.ports[0].services.remove(1);
+        assert_eq!(worst_level(&report), None);
+    }
+
+    #[test]
+    fn reports_without_port_data_can_still_be_read() {
+        let mut value = serde_json::to_value(fixtures::report()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("ports");
+        object["settings"].as_object_mut().unwrap().remove("ports");
+        object["summary"]
+            .as_object_mut()
+            .unwrap()
+            .remove("open_ports");
+        let parsed: ScanReport = serde_json::from_value(value).unwrap();
+        assert!(parsed.ports.is_empty() && parsed.settings.ports.is_empty());
+        assert!(
+            !view::render(&parsed, 120, false)
+                .join("\n")
+                .contains("Open ports")
+        );
     }
 }

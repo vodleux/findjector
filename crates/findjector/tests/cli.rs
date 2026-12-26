@@ -92,6 +92,7 @@ impl Lab {
             "scan",
             &self.target,
             "--offline",
+            "--no-ports",
             "--rate",
             "500",
             "--max-requests",
@@ -171,6 +172,8 @@ fn every_command_explains_itself_and_rejects_bad_usage() {
         &["update", "--source", "nope"],
         &["update", "--cpe", "nope"],
         &["scan", "com"],
+        &["scan", "127.0.0.1", "--ports", "0"],
+        &["scan", "127.0.0.1", "--ports", "22", "--no-ports"],
         &["unknown"],
         &["rules", "check"],
     ] {

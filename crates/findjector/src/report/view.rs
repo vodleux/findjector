@@ -6,12 +6,14 @@ use crate::intel::nvd::is_valid_cve_id;
 use crate::intel::store::finding_priority;
 use crate::messages;
 use crate::recheck::{Changes, FindingKey};
+use crate::sanitize::SafeText;
 use crate::terminal::{Cell, Column, Table, Tone};
 
 use super::host_rank;
 use super::model::{
     Confidence, ContentKind, ContentRecord, ContentSource, CveFinding, HostReport,
-    PackageFixStatus, ScanReport, Severity, SubdomainSource, TakeoverStatus, Technology,
+    PackageFixStatus, ScanReport, ServiceReport, Severity, SubdomainSource, TakeoverStatus,
+    Technology,
 };
 
 const HIDE_FIRST: u8 = 4;
@@ -19,6 +21,7 @@ const HIDE_SECOND: u8 = 3;
 const HIDE_THIRD: u8 = 2;
 const HIDE_LAST: u8 = 1;
 const MAX_SUBDOMAIN_ROWS: usize = 60;
+const MAX_PORT_ROWS: usize = 40;
 const MAX_TECHNOLOGY_ROWS: usize = 40;
 const MAX_CVE_ROWS: usize = 30;
 const MAX_POSTURE_ROWS: usize = 30;
@@ -27,11 +30,13 @@ const MAX_PATH_HOST_ROWS: usize = 30;
 const MAX_SOURCES_SHOWN: usize = 2;
 const MAX_HOSTS_NAMED: usize = 3;
 const FULL_ROW_LIMIT: usize = 1_000;
+const OVERVIEW_CELLS: usize = 6;
 
 pub fn tables(report: &ScanReport, full: bool) -> Vec<Table> {
     [
         overview(report),
         subdomains(report, full),
+        ports(report, full),
         technologies(report, full),
         vulnerabilities(report, full),
         exposures(report, full),
@@ -57,7 +62,9 @@ fn cap(limit: usize, full: bool) -> usize {
 }
 
 fn finding_filter(keys: &BTreeSet<FindingKey>) -> Box<FindingFilter<'_>> {
-    Box::new(|host, technology, finding| keys.contains(&FindingKey::new(host, technology, finding)))
+    Box::new(|origin, technology, finding| {
+        keys.contains(&FindingKey::new(origin, technology, finding))
+    })
 }
 
 pub fn render_recheck(
@@ -220,7 +227,11 @@ fn kind_label(kind: ContentKind) -> &'static str {
 }
 
 fn hosts_column(report: &ScanReport, min: usize) -> Column {
-    let single = report.hosts.len() <= 1;
+    let labels: BTreeSet<_> = report
+        .components()
+        .map(|component| component.host)
+        .collect();
+    let single = labels.len() <= 1;
     Column::flexible(messages::VIEW_HOSTS_COLUMN, min)
         .shrink_first()
         .optional(if single { HIDE_SECOND } else { HIDE_LAST })
@@ -234,12 +245,23 @@ fn addresses_text(addresses: &[String]) -> String {
     }
 }
 
+fn short_label<'a>(name: &'a str, domain: &str) -> &'a str {
+    name.strip_prefix(domain)
+        .filter(|rest| rest.starts_with(':'))
+        .unwrap_or(name)
+}
+
 fn hosts_text(names: &BTreeSet<String>, domain: &str, full: bool) -> String {
-    if names.len() == 1 {
-        return names.iter().next().cloned().unwrap_or_default();
-    }
     let mut ordered: Vec<&str> = names.iter().map(String::as_str).collect();
     ordered.sort_by_key(|name| host_rank(name, domain));
+    if !full {
+        for name in &mut ordered {
+            *name = short_label(name, domain);
+        }
+    }
+    if let [only] = ordered.as_slice() {
+        return (*only).to_owned();
+    }
     let shown: Vec<&str> = ordered
         .into_iter()
         .take(cap(MAX_HOSTS_NAMED, full))
@@ -384,9 +406,22 @@ fn overview(report: &ScanReport) -> Option<Table> {
         cells.push(Cell::plain(label));
         cells.push(count_cell(value, tone));
     }
-    if summary.ruled_out_cves > 0 {
-        cells.push(Cell::plain(messages::VIEW_METRIC_RULED_OUT));
-        cells.push(count_cell(summary.ruled_out_cves, Tone::Good));
+    let ports = (!report.settings.ports.is_empty()).then_some((
+        messages::VIEW_METRIC_PORTS,
+        summary.open_ports,
+        Tone::Plain,
+    ));
+    let ruled_out = (summary.ruled_out_cves > 0).then_some((
+        messages::VIEW_METRIC_RULED_OUT,
+        summary.ruled_out_cves,
+        Tone::Good,
+    ));
+    for (label, value, tone) in ports.into_iter().chain(ruled_out) {
+        if cells.len() >= OVERVIEW_CELLS {
+            table.push(std::mem::take(&mut cells));
+        }
+        cells.push(Cell::plain(label));
+        cells.push(count_cell(value, tone));
     }
     table.push(cells);
     Some(table)
@@ -394,7 +429,12 @@ fn overview(report: &ScanReport) -> Option<Table> {
 
 fn subdomains(report: &ScanReport, full: bool) -> Option<Table> {
     let mut live: BTreeMap<&str, &HostReport> = BTreeMap::new();
-    for host in &report.hosts {
+    for host in report
+        .hosts
+        .iter()
+        .filter(|host| host.other_port().is_none())
+        .chain(&report.hosts)
+    {
         live.entry(host.host.as_str()).or_insert(host);
     }
     let records: BTreeMap<&str, _> = report
@@ -523,6 +563,98 @@ fn subdomains(report: &ScanReport, full: bool) -> Option<Table> {
     Some(table)
 }
 
+fn service_cell(service: &ServiceReport) -> Cell {
+    let text = messages::view_service(service);
+    if service.confirmed {
+        Cell::plain(&text)
+    } else {
+        Cell::dim(&text)
+    }
+}
+
+fn ports(report: &ScanReport, full: bool) -> Option<Table> {
+    if report.ports.is_empty() {
+        return None;
+    }
+    let mut table = Table::new(
+        messages::VIEW_PORTS,
+        vec![
+            Column::flexible(messages::VIEW_HOST, 14).keep(),
+            Column::flexible(messages::VIEW_ADDRESS, 9)
+                .shrink_first()
+                .optional(HIDE_FIRST),
+            Column::fixed(messages::VIEW_PORT).right(),
+            Column::fixed(messages::VIEW_SERVICE),
+            Column::flexible(messages::VIEW_PORT_ANSWER, 16),
+        ],
+    );
+    let checked = report
+        .ports
+        .iter()
+        .filter(|address| address.skipped.is_none())
+        .count();
+    table.caption(&messages::view_ports_caption(
+        checked,
+        report.summary.open_ports,
+        report.ports.len().saturating_sub(checked),
+    ));
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    let mut guessed = false;
+    for address in &report.ports {
+        let name = address
+            .names
+            .first()
+            .map_or(address.address.as_str(), SafeText::as_str);
+        let address_cell = |shown: &str| {
+            Cell::dim(if shown == address.address {
+                messages::VIEW_NONE
+            } else {
+                &address.address
+            })
+        };
+        let state = match &address.skipped {
+            Some(reason) => Some((messages::VIEW_NOT_CHECKED_ADDRESS, reason.as_str())),
+            None if address.services.is_empty() => Some((messages::VIEW_NO_OPEN_PORTS, "")),
+            None => None,
+        };
+        if let Some((state, reason)) = state {
+            rows.push(vec![
+                Cell::plain(name),
+                address_cell(name),
+                Cell::dim(messages::VIEW_NONE),
+                Cell::dim(state),
+                Cell::dim(reason),
+            ]);
+        }
+        for service in &address.services {
+            guessed |= messages::view_service(service).ends_with('?');
+            let host = service.host.as_str();
+            let host = if host == address.address { name } else { host };
+            rows.push(vec![
+                Cell::new(host, Tone::Bold),
+                address_cell(host),
+                Cell::plain(&service.port.to_string()),
+                service_cell(service),
+                Cell::dim(match messages::view_answer(service).as_str() {
+                    "" => messages::VIEW_NONE,
+                    answer => answer,
+                }),
+            ]);
+        }
+    }
+    let total = rows.len();
+    let limit = cap(MAX_PORT_ROWS, full);
+    for row in rows.into_iter().take(limit) {
+        table.push(row);
+    }
+    if total > limit {
+        overflow(&mut table, total, limit);
+    } else if guessed {
+        table.footer(messages::VIEW_UNCONFIRMED_SERVICE);
+    }
+    Some(table)
+}
+
 struct TechnologyGroup<'a> {
     sample: &'a Technology,
     hosts: BTreeSet<String>,
@@ -534,8 +666,8 @@ struct TechnologyGroup<'a> {
 fn technologies(report: &ScanReport, full: bool) -> Option<Table> {
     let domain = target_domain(report);
     let mut groups: BTreeMap<(String, String), TechnologyGroup<'_>> = BTreeMap::new();
-    for host in &report.hosts {
-        for technology in &host.technologies {
+    for component in report.components() {
+        for technology in component.technologies {
             let version = technology
                 .version
                 .as_ref()
@@ -551,7 +683,7 @@ fn technologies(report: &ScanReport, full: bool) -> Option<Table> {
                     checked: false,
                 });
             group.checked |= technology.cves_checked;
-            group.hosts.insert(host.host.as_str().to_owned());
+            group.hosts.insert(component.host.to_string());
             for finding in &technology.findings {
                 group.cves.insert(finding.cve.as_str());
                 if finding.known_exploited.is_some() {
@@ -676,7 +808,7 @@ fn vulnerabilities(report: &ScanReport, full: bool) -> Option<Table> {
     })
 }
 
-type FindingFilter<'a> = dyn Fn(&HostReport, &Technology, &CveFinding) -> bool + 'a;
+type FindingFilter<'a> = dyn Fn(&str, &Technology, &CveFinding) -> bool + 'a;
 
 fn vulnerability_table(
     report: &ScanReport,
@@ -687,18 +819,18 @@ fn vulnerability_table(
     let domain = target_domain(report);
     let mut rows: BTreeMap<(String, String), (&CveFinding, String, BTreeSet<String>)> =
         BTreeMap::new();
-    for host in &report.hosts {
-        for technology in &host.technologies {
+    for component in report.components() {
+        for technology in component.technologies {
             let product = technology.release();
             for finding in technology
                 .findings
                 .iter()
-                .filter(|finding| keep(host, technology, finding))
+                .filter(|finding| keep(component.location, technology, finding))
             {
                 let entry = rows
                     .entry((finding.cve.as_str().to_owned(), product.clone()))
                     .or_insert_with(|| (finding, product.clone(), BTreeSet::new()));
-                entry.2.insert(host.host.as_str().to_owned());
+                entry.2.insert(component.host.to_string());
             }
         }
     }
@@ -790,7 +922,7 @@ fn exposures(report: &ScanReport, full: bool) -> Option<Table> {
                 ))
                 .or_insert_with(|| (exposure.severity, exposure.status, BTreeSet::new()))
                 .2
-                .insert(host.host.as_str().to_owned());
+                .insert(host.label().into_owned());
         }
     }
     if groups.is_empty() {
@@ -846,13 +978,13 @@ fn takeovers(report: &ScanReport) -> Option<Table> {
 fn posture(report: &ScanReport, full: bool) -> Option<Table> {
     let domain = target_domain(report);
     let mut groups: BTreeMap<(u8, String), (Severity, BTreeSet<String>)> = BTreeMap::new();
-    for host in &report.hosts {
-        for finding in &host.posture {
+    for component in report.components() {
+        for finding in component.posture {
             groups
                 .entry((severity_rank(finding.severity), finding.title.clone()))
                 .or_insert_with(|| (finding.severity, BTreeSet::new()))
                 .1
-                .insert(host.host.as_str().to_owned());
+                .insert(component.host.to_string());
         }
     }
     if groups.is_empty() {
@@ -989,7 +1121,7 @@ fn notable_paths(report: &ScanReport, full: bool) -> Option<Table> {
                     hosts: BTreeSet::new(),
                     via: BTreeSet::new(),
                 });
-            group.hosts.insert(host.host.as_str().to_owned());
+            group.hosts.insert(host.label().into_owned());
             group
                 .via
                 .extend(record.sources.iter().map(|source| content_source(*source)));
@@ -1041,7 +1173,7 @@ fn secrets(report: &ScanReport, full: bool) -> Option<Table> {
                     secret.masked.as_str().to_owned(),
                 ))
                 .or_default()
-                .insert(host.host.as_str().to_owned());
+                .insert(host.label().into_owned());
         }
     }
     if groups.is_empty() {
@@ -1130,5 +1262,22 @@ mod tests {
         technology.package = None;
         let shown = text(&report);
         assert!(!shown.to_uppercase().contains(&label));
+    }
+
+    #[test]
+    fn labels_on_the_target_itself_keep_only_the_port() {
+        for (name, expected) in [
+            ("example.com:22", ":22"),
+            ("example.com", "example.com"),
+            ("example.com.evil.test:22", "example.com.evil.test:22"),
+            ("api.example.com:22", "api.example.com:22"),
+        ] {
+            assert_eq!(super::short_label(name, "example.com"), expected);
+        }
+        let names = BTreeSet::from(["example.com:22".to_owned(), "example.com".to_owned()]);
+        assert_eq!(
+            super::hosts_text(&names, "example.com", true),
+            "2 hosts: example.com, example.com:22"
+        );
     }
 }

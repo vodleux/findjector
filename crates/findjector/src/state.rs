@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fsio;
 use crate::messages;
-use crate::report::model::{HostReport, SubdomainSection};
+use crate::report::model::{AddressReport, HostReport, SubdomainSection};
 use crate::sanitize::SafeText;
 
 const STATE_VERSION: u32 = 1;
@@ -17,6 +17,8 @@ pub struct Checkpoint {
     pub target: SafeText,
     pub completed: bool,
     pub subdomains: Option<SubdomainSection>,
+    #[serde(default)]
+    pub ports: Vec<AddressReport>,
     pub hosts: Vec<HostReport>,
 }
 
@@ -27,6 +29,7 @@ impl Checkpoint {
             target: SafeText::from_untrusted(target),
             completed: false,
             subdomains: None,
+            ports: Vec::new(),
             hosts: Vec::new(),
         }
     }

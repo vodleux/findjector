@@ -44,7 +44,7 @@ jobs:
       contents: read
       security-events: write
     env:
-      VERSION: v0.4.0
+      VERSION: v0.5.0
       FINDJECTOR_NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
     steps:
       - name: Install Findjector
@@ -77,7 +77,7 @@ Keep the previous JSON report (for example as a workflow artifact) and compare i
 findjector diff previous/findjector-example.com.json reports/findjector-example.com.json --fail-on-new
 ```
 
-The job then fails only when the new report adds a CVE finding, an exposure, a posture finding or a takeover candidate.
+The job then fails only when the new report adds a CVE finding, an exposure, a posture finding, a takeover candidate or an open port.
 
 ## Daily recheck
 

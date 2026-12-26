@@ -1,0 +1,370 @@
+[[product]]
+id = "openssh"
+name = "OpenSSH"
+category = "remote_access"
+cpe = ["openbsd:openssh"]
+source_package = "openssh"
+exact_components = 2
+
+[[rule]]
+product = "openssh"
+kind = "greeting"
+key = "ssh"
+pattern = '^SSH-[\d.]+-OpenSSH_(\d+\.\d+(?:\.\d+)?(?:p\d+)?)'
+version = 1
+
+[[rule]]
+product = "openssh"
+kind = "greeting"
+key = "ssh"
+pattern = '^SSH-[\d.]+-OpenSSH_for_Windows_(\d+\.\d+(?:p\d+)?)'
+version = 1
+
+[[product]]
+id = "dropbear"
+name = "Dropbear SSH"
+category = "remote_access"
+cpe = ["dropbear_ssh_project:dropbear_ssh"]
+exact_components = 2
+
+[[rule]]
+product = "dropbear"
+kind = "greeting"
+key = "ssh"
+pattern = '^SSH-2\.0-dropbear(?:_(\d{4}\.\d+|0\.\d+))?'
+version = 1
+
+[[product]]
+id = "vsftpd"
+name = "vsftpd"
+category = "file_transfer"
+cpe = ["vsftpd_project:vsftpd", "beasts:vsftpd"]
+exact_components = 3
+
+[[rule]]
+product = "vsftpd"
+kind = "greeting"
+key = "ftp"
+pattern = '^220[ -]\(vsFTPd (\d+\.\d+\.\d+)\)'
+version = 1
+
+[[product]]
+id = "proftpd"
+name = "ProFTPD"
+category = "file_transfer"
+cpe = ["proftpd:proftpd"]
+source_package = "proftpd-dfsg"
+eol = "proftpd"
+scheme = "openssl"
+exact_components = 3
+
+[[rule]]
+product = "proftpd"
+kind = "greeting"
+key = "ftp"
+pattern = '^220[ -]ProFTPD(?: (\d+\.\d+\.\d+(?:rc\d+|[a-z])?))? Server\b'
+version = 1
+
+[[product]]
+id = "pure_ftpd"
+name = "Pure-FTPd"
+category = "file_transfer"
+cpe = ["pureftpd:pure-ftpd"]
+
+[[rule]]
+product = "pure_ftpd"
+kind = "greeting"
+key = "ftp"
+pattern = '^220-+ Welcome to Pure-FTPd\b'
+
+[[product]]
+id = "filezilla_server"
+name = "FileZilla Server"
+category = "file_transfer"
+cpe = ["filezilla-project:filezilla_server"]
+exact_components = 3
+
+[[rule]]
+product = "filezilla_server"
+kind = "greeting"
+key = "ftp"
+pattern = '^220-FileZilla Server(?: version)? (\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "microsoft_ftp"
+name = "Microsoft FTP Service"
+category = "file_transfer"
+
+[[rule]]
+product = "microsoft_ftp"
+kind = "greeting"
+key = "ftp"
+pattern = '^220[ -]Microsoft FTP Service'
+
+[[product]]
+id = "exim"
+name = "Exim"
+category = "mail_server"
+cpe = ["exim:exim"]
+source_package = "exim4"
+eol = "exim"
+exact_components = 2
+
+[[rule]]
+product = "exim"
+kind = "greeting"
+key = "smtp"
+pattern = '^220[ -]\S+ ESMTP Exim (\d+\.\d+(?:\.\d+)*)'
+version = 1
+
+[[product]]
+id = "postfix"
+name = "Postfix"
+category = "mail_server"
+cpe = ["postfix:postfix"]
+eol = "postfix"
+exact_components = 3
+
+[[rule]]
+product = "postfix"
+kind = "greeting"
+key = "smtp"
+pattern = '^220[ -]\S+ ESMTP Postfix\b(?: \((\d+\.\d+\.\d+)\))?'
+version = 1
+
+[[product]]
+id = "sendmail"
+name = "Sendmail"
+category = "mail_server"
+cpe = ["sendmail:sendmail"]
+exact_components = 3
+
+[[rule]]
+product = "sendmail"
+kind = "greeting"
+key = "smtp"
+pattern = '^220[ -]\S+ ESMTP Sendmail (\d+\.\d+\.\d+)/'
+version = 1
+
+[[product]]
+id = "opensmtpd"
+name = "OpenSMTPD"
+category = "mail_server"
+cpe = ["opensmtpd:opensmtpd"]
+
+[[rule]]
+product = "opensmtpd"
+kind = "greeting"
+key = "smtp"
+pattern = '^220[ -]\S+ ESMTP OpenSMTPD\b'
+
+[[rule]]
+product = "exchange"
+kind = "greeting"
+key = "smtp"
+pattern = '^220[ -]\S+ Microsoft ESMTP MAIL Service ready\b'
+
+[[product]]
+id = "dovecot"
+name = "Dovecot"
+category = "mail_server"
+cpe = ["dovecot:dovecot"]
+eol = "dovecot"
+
+[[rule]]
+product = "dovecot"
+kind = "greeting"
+key = "imap"
+pattern = '^\* (?:OK|PREAUTH) .{0,200}\bDovecot\b'
+
+[[rule]]
+product = "dovecot"
+kind = "greeting"
+key = "pop3"
+pattern = '^\+OK .{0,40}\bDovecot\b'
+
+[[rule]]
+product = "dovecot"
+kind = "greeting"
+key = "sieve"
+pattern = '^"IMPLEMENTATION" "Dovecot\b'
+
+[[product]]
+id = "cyrus_imap"
+name = "Cyrus IMAP"
+category = "mail_server"
+cpe = ["cyrus:imap"]
+exact_components = 3
+
+[[rule]]
+product = "cyrus_imap"
+kind = "greeting"
+key = "imap"
+pattern = '^\* OK .{0,200}\bCyrus IMAP(?:4)? v?(\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "mysql"
+name = "MySQL"
+category = "database"
+cpe = ["oracle:mysql", "oracle:mysql_server"]
+source_package = "mysql-{major}.{minor}"
+eol = "mysql"
+exact_components = 3
+
+[[rule]]
+product = "mysql"
+kind = "greeting"
+key = "mysql"
+pattern = '^(\d+\.\d+\.\d+)(?:-(?:\d+ubuntu[\w.~+]*|log|debug|enterprise[\w-]*|commercial[\w-]*|google|azure|cll|lve))*$'
+version = 1
+
+[[product]]
+id = "percona_server"
+name = "Percona Server for MySQL"
+category = "database"
+cpe = ["percona:percona_server"]
+exact_components = 3
+
+[[rule]]
+product = "percona_server"
+kind = "greeting"
+key = "mysql"
+pattern = '^(\d+\.\d+\.\d+)-(?:rel)?\d+(?:\.\d+)?(?:-\d+(?:\.\d+)*)?(?:-log)?$'
+version = 1
+
+[[product]]
+id = "mariadb"
+name = "MariaDB"
+category = "database"
+cpe = ["mariadb:mariadb"]
+source_package = ["mariadb", "mariadb-{major}.{minor}"]
+eol = "mariadb"
+exact_components = 3
+
+[[rule]]
+product = "mariadb"
+kind = "greeting"
+key = "mysql"
+pattern = '^(?:5\.5\.5-)?(\d+\.\d+\.\d+)-MariaDB\b'
+version = 1
+
+[[product]]
+id = "redis"
+name = "Redis"
+category = "database"
+cpe = ["redis:redis", "redislabs:redis"]
+eol = "redis"
+exact_components = 3
+
+[[rule]]
+product = "redis"
+kind = "greeting"
+key = "redis"
+pattern = '^redis_version:(\d+\.\d+\.\d+)$'
+version = 1
+
+[[product]]
+id = "valkey"
+name = "Valkey"
+category = "database"
+cpe = ["lfprojects:valkey"]
+eol = "valkey"
+exact_components = 3
+
+[[rule]]
+product = "valkey"
+kind = "greeting"
+key = "redis"
+pattern = '\bvalkey_version:(\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "memcached"
+name = "Memcached"
+category = "database"
+cpe = ["memcached:memcached"]
+eol = "memcached"
+exact_components = 3
+
+[[rule]]
+product = "memcached"
+kind = "greeting"
+key = "memcached"
+pattern = '^VERSION (\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "mongodb"
+name = "MongoDB"
+category = "database"
+cpe = ["mongodb:mongodb"]
+eol = "mongodb"
+exact_components = 3
+
+[[rule]]
+product = "mongodb"
+kind = "greeting"
+key = "mongodb"
+pattern = '^(\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "mssql_server"
+name = "Microsoft SQL Server"
+category = "database"
+version_note = "NVD lists SQL Server by its year and build, not by this version number, so CVEs cannot be matched automatically; compare the build with Microsoft's update list."
+exact_components = 3
+
+[[rule]]
+product = "mssql_server"
+kind = "greeting"
+key = "mssql"
+pattern = '^(\d+\.\d+\.\d+)$'
+version = 1
+
+[[product]]
+id = "rabbitmq"
+name = "RabbitMQ"
+category = "message_broker"
+cpe = ["broadcom:rabbitmq_server", "vmware:rabbitmq", "pivotal_software:rabbitmq"]
+eol = "rabbitmq"
+exact_components = 3
+
+[[rule]]
+product = "rabbitmq"
+kind = "greeting"
+key = "amqp"
+pattern = '^RabbitMQ (\d+\.\d+\.\d+)'
+version = 1
+
+[[product]]
+id = "activemq"
+name = "Apache ActiveMQ"
+category = "message_broker"
+cpe = ["apache:activemq"]
+eol = "apache-activemq"
+exact_components = 3
+
+[[rule]]
+product = "activemq"
+kind = "greeting"
+key = "activemq"
+pattern = '^ActiveMQ(?: (\d+\.\d+\.\d+))?'
+version = 1
+
+[[product]]
+id = "zookeeper"
+name = "Apache ZooKeeper"
+category = "coordination"
+cpe = ["apache:zookeeper"]
+eol = "zookeeper"
+exact_components = 3
+
+[[rule]]
+product = "zookeeper"
+kind = "greeting"
+key = "zookeeper"
+pattern = '^Zookeeper version: (\d+\.\d+\.\d+)'
+version = 1

@@ -162,6 +162,15 @@ pub struct ScanArgs {
     #[arg(long, help = messages::CLI_SCAN_NO_PASSIVE, help_heading = messages::CLI_HEADING_DISCOVERY)]
     pub no_passive: bool,
 
+    #[arg(long, value_name = "PORTS", conflicts_with = "no_ports", help = messages::CLI_SCAN_PORTS, help_heading = messages::CLI_HEADING_DISCOVERY)]
+    pub ports: Option<String>,
+
+    #[arg(long, value_name = "N", conflicts_with = "no_ports", help = messages::CLI_SCAN_PORT_RATE, help_heading = messages::CLI_HEADING_LIMITS)]
+    pub port_rate: Option<u32>,
+
+    #[arg(long, help = messages::CLI_SCAN_NO_PORTS, help_heading = messages::CLI_HEADING_DISCOVERY)]
+    pub no_ports: bool,
+
     #[arg(long, help = messages::CLI_SCAN_NO_CONTENT, help_heading = messages::CLI_HEADING_DISCOVERY)]
     pub no_content: bool,
 
@@ -252,6 +261,9 @@ impl ScanArgs {
             subdomain_wordlist: None,
             no_subdomains: false,
             no_passive: false,
+            ports: None,
+            port_rate: None,
+            no_ports: false,
             no_content: false,
             no_exposure: false,
             no_takeover: false,

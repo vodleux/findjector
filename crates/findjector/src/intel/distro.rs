@@ -6,9 +6,9 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::intel::deb;
 use crate::intel::nvd::is_valid_cve_id;
 use crate::intel::osv::{OsvPackage, OsvRange};
+use crate::intel::{cpe, deb};
 use crate::report::model::SignalRecord;
 
 const MAX_VERSIONS_PER_RELEASE: usize = 4_096;
@@ -19,7 +19,7 @@ const MAX_RELEASES: usize = 64;
 const TRACKED_SHARE: usize = 20;
 const DATE_CHARS: usize = 10;
 const ELLIPSIS: char = '…';
-const EVIDENCE_KINDS: [&str; 2] = ["header", "body"];
+const MARIADB_MARK: &str = "MariaDB-";
 const OFFICIAL_REVISION: &str = r"^\d[\d.]*(?:(?:ubuntu|build)[\d.]+)?(?:~\d\d\.\d\d(?:\.\d+)*)?(?:\+esm\d+)?$|^\d[\d.]*(?:[+~]deb\d+u\d+)*$";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,6 +45,22 @@ impl Family {
         } else {
             None
         }
+    }
+
+    fn runs_on(self, vendor: &str) -> bool {
+        vendor == "linux"
+            || match self {
+                Self::Debian => vendor == "debian",
+                Self::Ubuntu => vendor == "canonical",
+            }
+    }
+
+    pub fn excluded_by(self, conditions: &[String]) -> bool {
+        !conditions.is_empty()
+            && conditions.iter().all(|condition| {
+                cpe::parse(condition)
+                    .is_some_and(|system| system.part == "o" && !self.runs_on(&system.vendor))
+            })
     }
 
     fn record_prefix(self) -> &'static str {
@@ -102,31 +118,105 @@ pub fn comment_after<'a>(text: &'a str, version: &str) -> Option<&'a str> {
     rest.split_once(')').map(|(comment, _)| comment)
 }
 
+pub fn after_version<'a>(text: &'a str, version: &str) -> Option<&'a str> {
+    let part_of_number = |ch: char| ch.is_ascii_alphanumeric() || ch == '.';
+    text.rmatch_indices(version).find_map(|(index, _)| {
+        let before = text.get(..index)?;
+        let after = text.get(index.checked_add(version.len())?..)?;
+        (!version.is_empty()
+            && !before.ends_with(part_of_number)
+            && !after.starts_with(part_of_number))
+        .then_some(after)
+    })
+}
+
+enum Shown {
+    Nothing,
+    Foreign,
+    Package(Family, Option<String>),
+}
+
+fn shown_in_response(signal: &SignalRecord, version: &str) -> Shown {
+    let evidence = signal.evidence.as_str();
+    let Some(word) = package_text(evidence, version) else {
+        return Shown::Nothing;
+    };
+    let revision = word
+        .get(version.len()..)
+        .and_then(|tail| tail.strip_prefix('-'));
+    if revision.is_some_and(|text| !official(text)) {
+        return Shown::Foreign;
+    }
+    let shown = if signal.kind == "body" {
+        comment_after(evidence, version).unwrap_or_default()
+    } else {
+        evidence
+    };
+    revision
+        .and_then(Family::of)
+        .or_else(|| Family::of(shown))
+        .map_or(Shown::Nothing, |family| {
+            Shown::Package(family, revision.map(|_| word.to_owned()))
+        })
+}
+
+fn shown_in_greeting(evidence: &str, version: &str) -> Shown {
+    let Some(rest) = after_version(evidence, version) else {
+        return Shown::Nothing;
+    };
+    let package = |family: Family, revision: &str| {
+        if official(revision) {
+            Shown::Package(family, Some(format!("{version}-{revision}")))
+        } else {
+            Shown::Foreign
+        }
+    };
+    if let Some(tail) = rest.strip_prefix('-') {
+        let word = tail.split_whitespace().next().unwrap_or_default();
+        let revision = word.strip_prefix(MARIADB_MARK).unwrap_or(word);
+        if revision.is_empty() || word == MARIADB_MARK.trim_end_matches('-') {
+            return Shown::Nothing;
+        }
+        return match Family::of(revision) {
+            Some(family) => package(family, revision),
+            None if official(revision) => Shown::Nothing,
+            None => Shown::Foreign,
+        };
+    }
+    let mut words = rest.split_whitespace();
+    let mut word = words.next().unwrap_or_default();
+    if word == "Server" {
+        word = words.next().unwrap_or_default();
+    }
+    let name = word.trim_matches(['(', ')']);
+    for family in [Family::Debian, Family::Ubuntu] {
+        match name.strip_prefix(family.name()) {
+            Some("") => return Shown::Package(family, None),
+            Some(tail) if tail.starts_with('/') => return Shown::Package(family, None),
+            Some(tail) => {
+                return tail
+                    .strip_prefix('-')
+                    .map_or(Shown::Nothing, |revision| package(family, revision));
+            }
+            None => {}
+        }
+    }
+    Shown::Nothing
+}
+
 pub fn identify(version: &str, signals: &[SignalRecord]) -> Option<Banner> {
     let mut found: Option<Banner> = None;
-    for signal in signals
-        .iter()
-        .filter(|signal| EVIDENCE_KINDS.contains(&signal.kind.as_str()))
-    {
-        let evidence = signal.evidence.as_str();
-        let Some(word) = package_text(evidence, version) else {
-            continue;
+    for signal in signals {
+        let shown = match signal.kind.as_str() {
+            "header" | "body" => shown_in_response(signal, version),
+            "greeting" => shown_in_greeting(signal.evidence.as_str(), version),
+            _ => Shown::Nothing,
         };
-        let revision = word
-            .get(version.len()..)
-            .and_then(|tail| tail.strip_prefix('-'));
-        if revision.is_some_and(|text| !official(text)) {
-            return None;
-        }
-        let shown = if signal.kind == "body" {
-            comment_after(evidence, version).unwrap_or_default()
-        } else {
-            evidence
+        let (family, installed) = match shown {
+            Shown::Nothing => continue,
+            Shown::Foreign => return None,
+            Shown::Package(family, installed) => (family, installed),
         };
-        let Some(family) = revision.and_then(Family::of).or_else(|| Family::of(shown)) else {
-            continue;
-        };
-        let installed = revision.map(|_| word.to_owned());
         match &mut found {
             None => found = Some(Banner { family, installed }),
             Some(known) if known.family != family => return None,
@@ -522,6 +612,37 @@ impl PackageRecords {
         builder.finish()
     }
 
+    pub fn package_version(&self, shown: &str) -> Option<String> {
+        if shown.contains(':') {
+            return Some(shown.to_owned());
+        }
+        let known = || {
+            self.releases
+                .values()
+                .flat_map(|release| release.versions.iter())
+        };
+        let candidates: BTreeSet<String> = known()
+            .filter_map(|version| deb::adopt_prefix(shown, version))
+            .collect();
+        if let Some(exact) = candidates
+            .iter()
+            .find(|candidate| candidate.rsplit(':').next() == Some(shown))
+        {
+            return Some(exact.clone());
+        }
+        if candidates.len() == 1 {
+            return candidates.into_iter().next();
+        }
+        let epochs: BTreeSet<Option<&str>> = known()
+            .map(|version| version.split_once(':').map(|(epoch, _)| epoch))
+            .collect();
+        match (epochs.len(), epochs.first()) {
+            (0, _) | (1, Some(None)) => Some(shown.to_owned()),
+            (1, Some(Some(epoch))) => Some(format!("{epoch}:{shown}")),
+            _ => None,
+        }
+    }
+
     fn tracked_on(&self, release: &str, day: &str) -> bool {
         !day.is_empty()
             && self
@@ -760,6 +881,139 @@ mod tests {
                 expected,
                 "{evidence}"
             );
+        }
+    }
+
+    #[test]
+    fn greetings_name_the_package_and_its_family() {
+        let greeting = |version: &str, text: &str| identify(version, &[signal("greeting", text)]);
+        let banner = |family: Family, installed: &str| {
+            Some(Banner {
+                family,
+                installed: (!installed.is_empty()).then(|| installed.to_owned()),
+            })
+        };
+        for (version, text, expected) in [
+            (
+                "8.9p1",
+                "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10",
+                banner(Family::Ubuntu, "8.9p1-3ubuntu0.10"),
+            ),
+            (
+                "9.2p1",
+                "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3",
+                banner(Family::Debian, "9.2p1-2+deb12u3"),
+            ),
+            (
+                "10.0p2",
+                "SSH-2.0-OpenSSH_10.0p2 Debian-7",
+                banner(Family::Debian, "10.0p2-7"),
+            ),
+            ("9.2p1", "SSH-2.0-OpenSSH_9.2p1 Debian-1~bpo11+1", None),
+            ("8.4p1", "SSH-2.0-OpenSSH_8.4p1 Raspbian-5+deb11u1", None),
+            ("9.8", "SSH-2.0-OpenSSH_9.8", None),
+            (
+                "8.0.36",
+                "8.0.36-0ubuntu0.22.04.1",
+                banner(Family::Ubuntu, "8.0.36-0ubuntu0.22.04.1"),
+            ),
+            (
+                "10.6.16",
+                "5.5.5-10.6.16-MariaDB-0ubuntu0.22.04.1",
+                banner(Family::Ubuntu, "10.6.16-0ubuntu0.22.04.1"),
+            ),
+            (
+                "11.8.3",
+                "11.8.3-MariaDB-0+deb13u1 from Debian",
+                banner(Family::Debian, "11.8.3-0+deb13u1"),
+            ),
+            ("10.3.39", "5.5.5-10.3.39-MariaDB", None),
+            ("10.3.39", "10.3.39-MariaDB-log", None),
+            ("10.11.6", "10.11.6-MariaDB-1:10.11.6+maria~ubu2204", None),
+            ("5.7.42", "5.7.42-log", None),
+            (
+                "4.95",
+                "220 debian.example.com ESMTP Exim 4.95 Ubuntu Tue, 01 Dec 2026",
+                banner(Family::Ubuntu, ""),
+            ),
+            (
+                "4.96",
+                "220 ubuntu.example.com ESMTP Exim 4.96 Tue, 01 Dec 2026",
+                None,
+            ),
+            (
+                "1.3.5e",
+                "220 ProFTPD 1.3.5e Server (Debian) [203.0.113.5]",
+                banner(Family::Debian, ""),
+            ),
+            (
+                "3.6.4",
+                "220 mail.example.com ESMTP Postfix (3.6.4) (Debian/GNU)",
+                None,
+            ),
+        ] {
+            assert_eq!(greeting(version, text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_banner_version_takes_the_epoch_of_the_package() {
+        let records = |versions: &[&str]| PackageRecords {
+            releases: BTreeMap::from([(
+                "24.04".to_owned(),
+                Release {
+                    versions: versions.iter().map(|text| (*text).to_owned()).collect(),
+                    ..Release::default()
+                },
+            )]),
+            ..PackageRecords::default()
+        };
+        let epoch = records(&["1:9.6p1-3ubuntu13", "1:9.6p1-3ubuntu13.5"]);
+        for (installed, expected) in [
+            ("9.6p1-3ubuntu13.5", "1:9.6p1-3ubuntu13.5"),
+            ("9.6p1-3ubuntu13.99", "1:9.6p1-3ubuntu13.99"),
+            ("2:9.6p1-1", "2:9.6p1-1"),
+        ] {
+            assert_eq!(epoch.package_version(installed).as_deref(), Some(expected));
+        }
+        let plain = records(&["8.0.36-0ubuntu0.24.04.1"]);
+        assert_eq!(plain.package_version("8.0.1-1").as_deref(), Some("8.0.1-1"));
+        let repacked = records(&["1:11.8.6-1", "1:11.8.9+ds-2"]);
+        assert_eq!(
+            repacked.package_version("11.8.9-0+deb13u1").as_deref(),
+            Some("1:11.8.9+ds-0+deb13u1")
+        );
+        let mixed = records(&["1:2.0-1", "1.0-1"]);
+        assert_eq!(mixed.package_version("1.0-1").as_deref(), Some("1.0-1"));
+        assert_eq!(mixed.package_version("2.0-1").as_deref(), Some("1:2.0-1"));
+        assert_eq!(mixed.package_version("1.5-1"), None);
+        assert_eq!(
+            records(&[]).package_version("1.5-1").as_deref(),
+            Some("1.5-1")
+        );
+    }
+
+    #[test]
+    fn conditions_on_another_system_exclude_a_family() {
+        let conditions = |systems: &[&str]| -> Vec<String> {
+            systems
+                .iter()
+                .map(|system| format!("cpe:2.3:{system}:*:*:*:*:*:*:*:*"))
+                .collect()
+        };
+        let alpine = conditions(&["o:alpinelinux:alpine_linux"]);
+        assert!(Family::Ubuntu.excluded_by(&alpine) && Family::Debian.excluded_by(&alpine));
+        let either = conditions(&["o:microsoft:windows", "o:canonical:ubuntu_linux"]);
+        assert!(!Family::Ubuntu.excluded_by(&either));
+        assert!(Family::Debian.excluded_by(&either));
+        for open in [
+            conditions(&["o:linux:linux_kernel"]),
+            conditions(&["a:vendor:other_product"]),
+            conditions(&["o:microsoft:windows", "a:vendor:other_product"]),
+            vec!["and 3 more".to_owned()],
+            Vec::new(),
+        ] {
+            assert!(!Family::Ubuntu.excluded_by(&open), "{open:?}");
         }
     }
 

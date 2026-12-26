@@ -1,6 +1,9 @@
 use std::io;
 
-use super::model::ScanReport;
+use crate::messages;
+use crate::sanitize::SafeText;
+
+use super::model::{AddressReport, ScanReport};
 
 const HEADER: [&str; 10] = [
     "type",
@@ -53,12 +56,52 @@ fn row(writer: &mut csv::Writer<Vec<u8>>, cells: [&str; 10]) -> io::Result<()> {
     writer.write_record(&safe).map_err(io::Error::other)
 }
 
+fn address_rows(writer: &mut csv::Writer<Vec<u8>>, address: &AddressReport) -> io::Result<()> {
+    let names: Vec<&str> = address.names.iter().map(SafeText::as_str).collect();
+    row(
+        writer,
+        [
+            "address",
+            &address.address,
+            &names.join(" "),
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            &messages::report_address(address),
+        ],
+    )?;
+    for service in &address.services {
+        row(
+            writer,
+            [
+                "port",
+                &address.address,
+                &messages::view_service(service),
+                "",
+                service.endpoint.as_str(),
+                "",
+                "",
+                "",
+                "",
+                &messages::view_answer(service),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn render(report: &ScanReport) -> io::Result<Vec<u8>> {
     let mut writer = csv::Writer::from_writer(Vec::new());
     writer.write_record(HEADER).map_err(io::Error::other)?;
-    for host in &report.hosts {
-        let origin = host.origin.as_str();
-        for technology in &host.technologies {
+    for address in &report.ports {
+        address_rows(&mut writer, address)?;
+    }
+    for component in report.components() {
+        let origin = component.location;
+        for technology in component.technologies {
             let version = technology
                 .version
                 .as_ref()
@@ -125,7 +168,7 @@ pub fn render(report: &ScanReport) -> io::Result<Vec<u8>> {
                 )?;
             }
         }
-        for finding in &host.posture {
+        for finding in component.posture {
             let severity = format!("{:?}", finding.severity);
             row(
                 &mut writer,
@@ -143,6 +186,9 @@ pub fn render(report: &ScanReport) -> io::Result<Vec<u8>> {
                 ],
             )?;
         }
+    }
+    for host in &report.hosts {
+        let origin = host.origin.as_str();
         for exposure in &host.exposures {
             let severity = format!("{:?}", exposure.severity);
             row(
@@ -227,7 +273,7 @@ mod tests {
 
     #[test]
     fn csv_parses_back_with_a_fixed_column_count() {
-        let bytes = render(&fixtures::report()).unwrap();
+        let bytes = render(&fixtures::report_with_services()).unwrap();
         let mut reader = csv::Reader::from_reader(bytes.as_slice());
         let mut types = Vec::new();
         for record in reader.records() {

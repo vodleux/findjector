@@ -5,11 +5,11 @@ Findjector is one Rust binary built from a library crate (`crates/findjector`) a
 ## Pipeline
 
 ```text
-target ─► scope ─► subdomains ─────────► live probe ─► per-host jobs (parallel) ─┬─► intel ─► reports
-                   CT, Wayback, DNS         (redirects)   content engine          │   NVD + OSV
-                   records, CNAMEs,                       fingerprint + probes    │
-                   wordlist, permutations,                WordPress extensions    │
-                   per-zone brute force                   exposure + posture      │
+target ─► scope ─► subdomains ─► live probe ─► ports ─► per-host jobs (parallel) ─┬─► intel ─► reports
+                   CT, Wayback,  (redirects)   greetings, content engine          │   NVD + OSV
+                   DNS records,                further   fingerprint + probes    │
+                   CNAMEs, wordlist,           sites     WordPress extensions    │
+                   permutations                          exposure + posture      │
                         ▲                                                         │
                         └──── names from pages, scripts, headers, redirects, ─────┘
                               certificates (up to `discovery_rounds` rounds)
@@ -20,6 +20,29 @@ Discovery is iterative. After the first round of hosts is scanned, every in-scop
 
 Each host job owns its fingerprint collector, so hosts run in parallel without shared mutable state. Finished hosts are written to the checkpoint file when `--resume` is used. The checkpoint is marked complete only after every report has been written. The first Ctrl-C stops new work and writes a partial report; a second Ctrl-C exits immediately.
 
+## Port check
+
+`ports::stage` runs once per discovery round, after the live probe and before the host jobs. It groups the new host names by address, so a server with many names is checked once, and leaves out addresses that are not the target's:
+
+- addresses the address policy refuses,
+- addresses of hosts whose response headers or cookies name a hosted edge, website builder or app platform (rules with `hosted = true`), and the published ranges of Cloudflare and Fastly,
+- addresses that are only reached through a CNAME outside the target's registrable domain. Names that stand for a single machine, such as `*.compute.amazonaws.com`, are an exception.
+
+A target given as an IP address is always checked. `ports::engine` opens plain TCP connections, paced per address by the same throttle type as HTTP requests and with at most 128 sockets open at once. A connection attempt lasts 2.5 seconds, which includes one retransmission by the kernel. When 20 or more ports are open, three random high ports are tried; if they accept too, only services that really answered are listed.
+
+What happens on an open port depends on the habit of its usual service (`ports::list`):
+
+| Habit | Behaviour |
+| --- | --- |
+| Greets first (SSH, FTP, SMTP, POP3, IMAP, MySQL, VNC and others) | The greeting is read, for up to 8 seconds; on ports 465, 990, 993 and 995 after a TLS handshake |
+| Answers a question (Redis, Memcached, ZooKeeper, PostgreSQL, MongoDB, SQL Server, AMQP, Remote Desktop, SMB) | One fixed request that needs no login, then the reply is read |
+| Web, or a port without an entry | A short wait for a greeting, then `discovery::probe` tries HTTP and HTTPS |
+| Quiet (DNS, LDAP, Oracle, Kafka and others) | Only a short wait for a greeting |
+
+`ports::greeting` and `ports::question` are pure parsers. They name a service by the bytes it sent, so SSH on port 443 is reported as SSH, and a port whose service stays silent is marked as not confirmed. A silent port that is not a website is asked the fixed questions of `ports::question` one after another, at most 64 such ports per address. Printer and industrial control ports are never written to, even when `--ports` names them.
+
+Sites found on other ports are compared with the sites already known at the same address (title, structure, server header). Only new ones are admitted: the HTTP client gets a wider scope that contains exactly these host and port pairs.
+
 ## Modules
 
 | Module | Responsibility |
@@ -28,7 +51,7 @@ Each host job owns its fingerprint collector, so hosts run in parallel without s
 | `cancel` | Shared cancellation signal; interrupts throttle waits, HTTP requests and intel downloads |
 | `config` | Config file, environment, bounded settings, scan plan |
 | `scope` | Target parsing, domain-tree scope, address classification and policy |
-| `net` | HTTP client (scope and address checks on every request and redirect, caps, retries, throttling), DNS resolver, body decoding |
+| `net` | HTTP client (scope and address checks on every request and redirect, caps, retries, throttling), DNS resolver, body decoding, TLS for service greetings |
 | `posture` | Header, cookie, CORS and plain-HTTP login checks, TLS certificate summary, favicon hash |
 | `net::cert` | Bounded DER reader for the peer certificate: names, issuer, validity |
 | `sanitize` | `SafeText`, terminal escape stripping, secret masking, URL redaction, Markdown escaping |
@@ -36,6 +59,7 @@ Each host job owns its fingerprint collector, so hosts run in parallel without s
 | `fsio` | Atomic owner-only writes, private directories, bounded reads, ownership hand-back under sudo |
 | `discovery::subdomain` | crt.sh, CertSpotter, Wayback Machine, DNS record names, CNAME expansion, wordlist, permutations, per-zone brute force, wildcard detection per zone |
 | `discovery::probe` | Live origin detection |
+| `ports` | Port check: port list, connections, greeting parsers, edge recognition, sites on other ports |
 | `discovery::content` | Unified crawl and wordlist engine with per-directory calibration |
 | `discovery::soft404` | Response shapes and baseline judgement |
 | `discovery::robots`, `sitemap`, `javascript` | Bounded parsers that feed the content engine |
@@ -66,7 +90,7 @@ Traps are cut off by path length, repeating segments, numeric sibling limits and
 
 ## Fingerprinting
 
-Rules come from TOML files embedded in the binary (`crates/findjector/rules`) and from optional external files. Each rule names a product, a signal kind and a linear-time regular expression with an optional version group. Header rules are indexed by header name. Body, script, URL, cookie, meta and JavaScript rules are prefiltered with a `RegexSet`, so each response is scanned once per kind.
+Rules come from TOML files embedded in the binary (`crates/findjector/rules`) and from optional external files. Each rule names a product, a signal kind and a linear-time regular expression with an optional version group. Header rules are indexed by header name and greeting rules by service. Body, script, URL, cookie, meta and JavaScript rules are prefiltered with a `RegexSet`, so each response is scanned once per kind.
 
 Versions from all signals are reconciled. A shorter version that is a prefix of a longer one supports it. Incompatible versions mark the result as conflicting, except for JavaScript libraries: a page can load several copies, so each version becomes its own entry. Confidence depends on exactness, on the number of independent signal sources and on distribution markers.
 

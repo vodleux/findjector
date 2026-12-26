@@ -5,7 +5,10 @@ use crate::messages;
 use crate::sanitize::{SafeText, escape_markdown as md};
 
 use super::detail::ruled_out_lines;
-use super::model::{ContentSource, CveFinding, HostReport, ScanReport, Summary, Technology};
+use super::model::{
+    AddressReport, ContentSource, CveFinding, HostReport, PostureFinding, ScanReport, Summary,
+    Technology, TlsSummary,
+};
 
 const MAX_CONTENT_ROWS: usize = 500;
 const MAX_ENDPOINT_ROWS: usize = 100;
@@ -63,7 +66,7 @@ fn summary(out: &mut String, summary: &Summary) {
         ),
     );
     line(out, "| --- | --- |");
-    let rows: [(&str, usize); 15] = [
+    let rows: [(&str, usize); 16] = [
         (messages::REPORT_SUBDOMAINS, summary.subdomains_found),
         (
             messages::REPORT_RESOLVED_SUBDOMAINS,
@@ -74,6 +77,7 @@ fn summary(out: &mut String, summary: &Summary) {
             summary.takeover_candidates,
         ),
         (messages::REPORT_LIVE_HOSTS, summary.live_hosts),
+        (messages::REPORT_OPEN_PORTS, summary.open_ports),
         (messages::REPORT_CONTENT_RECORDS, summary.content_records),
         (messages::REPORT_TECHNOLOGIES, summary.technologies),
         (
@@ -278,6 +282,141 @@ fn technology(out: &mut String, tech: &Technology) {
     out.push('\n');
 }
 
+fn tls(out: &mut String, tls: &TlsSummary) {
+    line(out, &format!("### {}\n", messages::REPORT_TLS));
+    let show =
+        |value: Option<&SafeText>| value.map_or_else(|| "-".to_owned(), |text| md(text.as_str()));
+    line(
+        out,
+        &format!(
+            "- {}: {}",
+            messages::REPORT_TLS_SUBJECT,
+            show(tls.subject.as_ref())
+        ),
+    );
+    line(
+        out,
+        &format!(
+            "- {}: {}",
+            messages::REPORT_TLS_ISSUER,
+            show(tls.issuer.as_ref())
+        ),
+    );
+    line(
+        out,
+        &format!(
+            "- {}: {}",
+            messages::REPORT_TLS_EXPIRES,
+            messages::report_tls_expiry(tls.not_after.as_deref(), tls.days_remaining)
+        ),
+    );
+    if !tls.names.is_empty() {
+        let names: Vec<String> = tls.names.iter().map(|name| code(name.as_str())).collect();
+        line(
+            out,
+            &format!("- {}: {}", messages::REPORT_TLS_NAMES, names.join(", ")),
+        );
+    }
+    out.push('\n');
+}
+
+fn posture(out: &mut String, findings: &[PostureFinding]) {
+    if findings.is_empty() {
+        return;
+    }
+    line(out, &format!("### {}\n", messages::REPORT_POSTURE));
+    line(
+        out,
+        &format!(
+            "| {} | {} | {} | {} |",
+            messages::REPORT_SEVERITY,
+            messages::REPORT_CHECK,
+            messages::REPORT_URL,
+            messages::REPORT_EVIDENCE
+        ),
+    );
+    line(out, "| --- | --- | --- | --- |");
+    for finding in findings {
+        line(
+            out,
+            &format!(
+                "| {:?} | {} | {} | {} |",
+                finding.severity,
+                md(&finding.title),
+                code(finding.url.as_str()),
+                md(finding.evidence.as_str())
+            ),
+        );
+    }
+    out.push('\n');
+}
+
+fn address(out: &mut String, address: &AddressReport) {
+    line(
+        out,
+        &format!(
+            "## {} {}\n",
+            messages::REPORT_ADDRESS,
+            code(&address.address)
+        ),
+    );
+    if !address.names.is_empty() {
+        let names: Vec<String> = address.names.iter().map(|name| md(name.as_str())).collect();
+        line(
+            out,
+            &format!("- {}: {}", messages::REPORT_NAMES, names.join(", ")),
+        );
+    }
+    line(
+        out,
+        &format!("- {}\n", md(&messages::report_address(address))),
+    );
+    if !address.services.is_empty() {
+        line(
+            out,
+            &format!(
+                "| {} | {} | {} |",
+                messages::REPORT_PORT,
+                messages::REPORT_SERVICE,
+                messages::REPORT_ANSWER
+            ),
+        );
+        line(out, "| --- | --- | --- |");
+        for service in &address.services {
+            line(
+                out,
+                &format!(
+                    "| {} | {} | {} |",
+                    service.port,
+                    md(&messages::view_service(service)),
+                    md(&messages::view_answer(service))
+                ),
+            );
+        }
+        out.push('\n');
+    }
+    for service in &address.services {
+        if service.technologies.is_empty() && service.posture.is_empty() && service.tls.is_none() {
+            continue;
+        }
+        line(
+            out,
+            &format!(
+                "### {} {}\n",
+                messages::REPORT_SERVICE,
+                code(service.endpoint.as_str())
+            ),
+        );
+        posture(out, &service.posture);
+        if let Some(summary) = &service.tls {
+            tls(out, summary);
+        }
+        for tech in &service.technologies {
+            technology(out, tech);
+        }
+    }
+}
+
 fn host(out: &mut String, host: &HostReport) {
     line(
         out,
@@ -371,70 +510,9 @@ fn host(out: &mut String, host: &HostReport) {
         }
         out.push('\n');
     }
-    if !host.posture.is_empty() {
-        line(out, &format!("### {}\n", messages::REPORT_POSTURE));
-        line(
-            out,
-            &format!(
-                "| {} | {} | {} | {} |",
-                messages::REPORT_SEVERITY,
-                messages::REPORT_CHECK,
-                messages::REPORT_URL,
-                messages::REPORT_EVIDENCE
-            ),
-        );
-        line(out, "| --- | --- | --- | --- |");
-        for finding in &host.posture {
-            line(
-                out,
-                &format!(
-                    "| {:?} | {} | {} | {} |",
-                    finding.severity,
-                    md(&finding.title),
-                    code(finding.url.as_str()),
-                    md(finding.evidence.as_str())
-                ),
-            );
-        }
-        out.push('\n');
-    }
-    if let Some(tls) = &host.tls {
-        line(out, &format!("### {}\n", messages::REPORT_TLS));
-        let show = |value: Option<&SafeText>| {
-            value.map_or_else(|| "-".to_owned(), |text| md(text.as_str()))
-        };
-        line(
-            out,
-            &format!(
-                "- {}: {}",
-                messages::REPORT_TLS_SUBJECT,
-                show(tls.subject.as_ref())
-            ),
-        );
-        line(
-            out,
-            &format!(
-                "- {}: {}",
-                messages::REPORT_TLS_ISSUER,
-                show(tls.issuer.as_ref())
-            ),
-        );
-        line(
-            out,
-            &format!(
-                "- {}: {}",
-                messages::REPORT_TLS_EXPIRES,
-                messages::report_tls_expiry(tls.not_after.as_deref(), tls.days_remaining)
-            ),
-        );
-        if !tls.names.is_empty() {
-            let names: Vec<String> = tls.names.iter().map(|name| code(name.as_str())).collect();
-            line(
-                out,
-                &format!("- {}: {}", messages::REPORT_TLS_NAMES, names.join(", ")),
-            );
-        }
-        out.push('\n');
+    posture(out, &host.posture);
+    if let Some(summary) = &host.tls {
+        tls(out, summary);
     }
     if let Some(hash) = host.favicon_hash {
         line(
@@ -686,6 +764,9 @@ pub fn render(report: &ScanReport) -> String {
         }
         out.push('\n');
     }
+    for item in &report.ports {
+        address(&mut out, item);
+    }
     for item in &report.hosts {
         host(&mut out, item);
     }
@@ -713,7 +794,7 @@ mod tests {
 
     #[test]
     fn hostile_strings_cannot_inject_markdown_or_html() {
-        let text = render(&fixtures::report());
+        let text = render(&fixtures::report_with_services());
         assert!(!text.contains("<script>"));
         assert!(!text.contains("](javascript:"));
         assert!(!text.contains('\u{1b}'));
@@ -725,7 +806,7 @@ mod tests {
     #[test]
     fn target_urls_are_code_spans_that_cannot_break_out() {
         assert_eq!(code("http://evil.test/a`b|c"), "`http://evil.test/a'b¦c`");
-        let text = render(&fixtures::report());
+        let text = render(&fixtures::report_with_services());
         assert!(text.contains("`http://target.test/admin/`"));
     }
 
