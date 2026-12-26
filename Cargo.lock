@@ -420,7 +420,7 @@ checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "findjector"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "csv",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "hostile-target"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flate2",
  "tokio",

@@ -146,7 +146,14 @@ fn merge(technology: &mut Technology, assessment: Assessment, feeds: &Feeds) {
     if !assessment.complete {
         let known: BTreeSet<String> = findings
             .iter()
-            .map(|finding| finding.cve.as_str().to_owned())
+            .map(|finding| &finding.cve)
+            .chain(
+                technology
+                    .package
+                    .iter()
+                    .flat_map(|package| package.ruled_out.iter().map(|entry| &entry.cve)),
+            )
+            .map(|cve| cve.as_str().to_owned())
             .collect();
         findings.extend(
             earlier
@@ -314,7 +321,9 @@ mod tests {
     use crate::fsio;
     use crate::intel::cache::{self, CacheStore};
     use crate::report::fixtures;
-    use crate::report::model::{Confidence, EpssScore, ExploitReference, KnownExploited};
+    use crate::report::model::{
+        Confidence, EpssScore, ExploitReference, KnownExploited, RuledOutCve,
+    };
     use crate::sanitize::SafeText;
 
     const NEW_CVE: &str = r#"{"totalResults":1,"vulnerabilities":[
@@ -482,6 +491,46 @@ mod tests {
                 assert_eq!(left.caveats, right.caveats);
             }
         }
+    }
+
+    #[test]
+    fn incomplete_data_does_not_bring_back_what_was_ruled_out() {
+        let mut technology = php_report().hosts[0].technologies[0].clone();
+        technology.package = None;
+        let mut kept = technology.findings[0].clone();
+        kept.cve = SafeText::from_trusted("CVE-2030-0002");
+        let mut excluded = kept.clone();
+        excluded.cve = SafeText::from_trusted("CVE-2030-0003");
+        technology.findings = vec![kept, excluded.clone()];
+        let assessment = Assessment {
+            cpe: None,
+            lifecycle: None,
+            vulnerability_note: SafeText::from_trusted("test"),
+            cves_checked: true,
+            complete: false,
+            package: Some(DistributionPackage {
+                distribution: SafeText::from_trusted("Rocky Linux"),
+                name: SafeText::from_trusted("php"),
+                releases: vec![SafeText::from_trusted("9")],
+                installed: None,
+                ruled_out: vec![RuledOutCve {
+                    cve: excluded.cve,
+                    reason: SafeText::from_trusted("test"),
+                }],
+            }),
+            findings: Vec::new(),
+        };
+        merge(
+            &mut technology,
+            assessment,
+            &Feeds::of(&IntelStore::empty()),
+        );
+        let left: Vec<&str> = technology
+            .findings
+            .iter()
+            .map(|finding| finding.cve.as_str())
+            .collect();
+        assert_eq!(left, ["CVE-2030-0002"]);
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ use crate::intel::exploitdb;
 use crate::intel::kev::KevCatalog;
 use crate::intel::nvd::{NvdResponse, is_valid_cve_id};
 use crate::intel::osv::{self, OsvPage, OsvResponse};
+use crate::intel::redhat::{RedHatRecords, StateRecord};
 use crate::intel::wpvuln::WpResponse;
 use crate::messages;
 use crate::net::dns::DnsResolver;
@@ -32,6 +33,10 @@ const NVD_PAUSE_WITH_KEY: Duration = Duration::from_millis(700);
 const NVD_BACKOFF: Duration = Duration::from_secs(35);
 const NVD_RETRIES: usize = 2;
 const OSV_MAX_PAGES: usize = 10;
+const RED_HAT_ECOSYSTEM: &str = "Red Hat";
+const RED_HAT_PAGE: usize = 1_000;
+const RED_HAT_MAX_PAGES: usize = 10;
+const RED_HAT_PAUSE: Duration = Duration::from_millis(500);
 const MAX_WORDPRESS_LOOKUPS: usize = 1_000;
 const MAX_WORDPRESS_FAILURES: usize = 3;
 const OSV_PAUSE: Duration = Duration::from_millis(200);
@@ -409,6 +414,38 @@ pub async fn update_osv_package(
     Ok(payload.vulns.len())
 }
 
+fn red_hat_page_url(base: &Url, package: &str, page: usize) -> Url {
+    let mut url = base.clone();
+    url.query_pairs_mut()
+        .append_pair("package", package)
+        .append_pair("include_package_state", "true")
+        .append_pair("per_page", &RED_HAT_PAGE.to_string())
+        .append_pair("page", &page.to_string());
+    url
+}
+
+async fn red_hat_states(
+    client: &HttpClient,
+    settings: &Settings,
+    package: &str,
+) -> Result<Vec<StateRecord>, NetError> {
+    let mut collected = Vec::new();
+    for page in 1..=RED_HAT_MAX_PAGES {
+        let url = red_hat_page_url(&settings.sources.redhat, package, page);
+        let records: Vec<StateRecord> = serde_json::from_slice(&fetch(client, &url).await?)
+            .map_err(|error| parse_error(&error))?;
+        let received = records.len();
+        collected.extend(records);
+        if received < RED_HAT_PAGE {
+            return Ok(collected);
+        }
+        client.pause(RED_HAT_PAUSE).await?;
+    }
+    Err(NetError::Protocol(messages::red_hat_incomplete(
+        RED_HAT_MAX_PAGES,
+    )))
+}
+
 pub async fn update_distribution_package(
     client: &HttpClient,
     settings: &Settings,
@@ -416,9 +453,18 @@ pub async fn update_distribution_package(
     family: Family,
     package: &str,
 ) -> Result<usize, NetError> {
-    let feed: Vec<FeedRecord> = osv_records(client, settings, family.name(), package).await?;
-    let records = PackageRecords::build(family, package, &feed);
-    let bytes = serde_json::to_vec(&records).map_err(|error| parse_error(&error))?;
+    let encoded = if family == Family::RedHat {
+        let states = red_hat_states(client, settings, package).await?;
+        let advisories: Vec<FeedRecord> =
+            osv_records(client, settings, RED_HAT_ECOSYSTEM, package).await?;
+        let records = RedHatRecords::build(package, &states, &advisories);
+        serde_json::to_vec(&records).map(|bytes| (bytes, records.cves.len()))
+    } else {
+        let feed: Vec<FeedRecord> = osv_records(client, settings, family.name(), package).await?;
+        let records = PackageRecords::build(family, package, &feed);
+        serde_json::to_vec(&records).map(|bytes| (bytes, records.cves.len()))
+    };
+    let (bytes, count) = encoded.map_err(|error| parse_error(&error))?;
     store
         .write_file(
             cache::DISTRIBUTION,
@@ -426,7 +472,7 @@ pub async fn update_distribution_package(
             &bytes,
         )
         .map_err(|error| io_error(&error))?;
-    Ok(records.cves.len())
+    Ok(count)
 }
 
 pub async fn update_wordpress_extension(

@@ -460,6 +460,10 @@ pub fn osv_incomplete(pages: usize) -> String {
     format!("OSV returned more than {pages} pages; the cache was left unchanged")
 }
 
+pub fn red_hat_incomplete(pages: usize) -> String {
+    format!("Red Hat returned more than {pages} pages; the cache was left unchanged")
+}
+
 pub fn nvd_fetched_on_demand(vendor: &str, product: &str) -> String {
     format!("NVD records for {vendor}:{product} were fetched on demand and cached")
 }
@@ -578,9 +582,15 @@ pub fn package_assessment(
 pub const RELEASE_NOT_AFFECTED: &str = "not affected";
 pub const RELEASE_WITHOUT_RECORD: &str = "no record";
 
-pub fn release_fixed_in(version: &str, paid: bool) -> String {
-    let channel = if paid { " with Ubuntu Pro" } else { "" };
+pub const UBUNTU_PRO: &str = " with Ubuntu Pro";
+pub const EXTENDED_SUPPORT: &str = " with extended support";
+
+pub fn release_fixed_in(version: &str, channel: &str) -> String {
     format!("fixed in {version}{channel}")
+}
+
+pub fn release_not_affected_from(version: &str) -> String {
+    format!("not affected in {version}")
 }
 
 pub fn release_without_fix(unimportant: bool) -> String {

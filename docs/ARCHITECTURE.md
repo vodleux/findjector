@@ -70,6 +70,7 @@ Sites found on other ports are compared with the sites already known at the same
 | `takeover` | Dangling CNAME and unclaimed-resource detection |
 | `intel` | Cache, update, version comparison, CPE parsing, NVD matching, OSV advisories and CVSS 3.x scoring, WPVulnerability records, KEV, EPSS, Exploit-DB, end-of-life |
 | `intel::distro`, `intel::deb` | Debian and Ubuntu package records, banner recognition, package version ordering |
+| `intel::redhat`, `intel::rpm` | Red Hat package records and their use for rebuilds, RPM version ordering |
 | `session` | Logged-in session: input, where it may be sent, hiding its values, the crawl behind the login |
 | `recheck` | Matching an earlier report against current data without contacting the target |
 | `report` | Model (schema 3), JSON, Markdown, HTML, SARIF, CSV, diff, terminal tables |
@@ -119,7 +120,7 @@ Versions from all signals are reconciled. A shorter version that is a prefix of 
 | endoflife.date (tracked per file) | `eol/<slug>.json` | 30 days |
 | OSV (per `ecosystem:package`, tracked per file) | `osv/<ecosystem>__<package>.json` | 7 days |
 | WPVulnerability (per plugin or theme, tracked per file) | `wpvulnerability/<kind>__<slug>.json` | 7 days |
-| Debian and Ubuntu packages (from OSV, tracked per file) | `distribution/<family>__<package>.json` | 7 days |
+| Debian, Ubuntu and Red Hat packages (tracked per file) | `distribution/<family>__<package>.json` | 7 days |
 
 `findjector update` and online scans download data again when it is older than 20 hours. A scan limits this to the feeds and to the products it detected with a usable version. When NVD does not answer, the cached records are kept, the remaining cached products are not retried and the report carries a warning. The last column is the age at which a report warns that findings may be incomplete, which happens with `--offline` or when a source stays unreachable.
 
@@ -134,6 +135,13 @@ Debian and Ubuntu package records come from OSV, which mirrors the Debian securi
 - **Release.** An exact package version is looked up in the records. Otherwise a version belongs to an Ubuntu release when it is the newest one that release ships, and to a Debian release when it is the version the release started with or one published for it (`~deb12u1`). A version can belong to several releases, and every one of them is judged. Versions no release ships, and third-party packages such as those from `deb.sury.org`, are not judged.
 - **Fix.** With an exact package version, the comparison with the fixed version decides, using the ordering of `dpkg`. Without one, a fix in a newer upstream version is missing, a fix in an older one is included, and a fix in the same upstream version is possibly installed.
 - **Not affected.** A record that lists other releases but not this one means that this release is not affected, as long as the release was still tracked when the CVE was published. Security advisories (USN, DSA, DLA) are used as a cross-check: when an advisory ships a fixed version for a release that no CVE record of that release explains, the CVEs it names stay undetermined instead of being ruled out. Records that cannot be read are never taken as "not affected". A CVE with no record at all is only marked as not listed. Debian releases in long-term support are judged by their advisories alone.
+
+Red Hat package records join two sources: Red Hat's security data API, which states for each CVE whether a release is affected, and the Red Hat advisories in OSV, which name the exact package of each fix. They are used for Red Hat Enterprise Linux and for CentOS, Rocky Linux, AlmaLinux and CentOS Stream, which build the same sources. Only the version banner of Apache names these systems (`Apache/2.4.6 (CentOS) OpenSSL/1.0.2k-fips PHP/5.4.16`), so only software in that banner is judged.
+
+- **Release.** The Apache version names the major release, because each one ships its own versions. The version of the software must also be one that this release ships, in the package or in one of its module streams. A PHP 7.4 on a system whose Apache comes from release 7 is third-party software and is not judged.
+- **Fix.** The banner has no package release. When Red Hat fixed a CVE only in older upstream versions, the detected one was built later and contains the fix; this is applied to Apache and OpenSSL, and for other software, which may come from another repository, the fix stays possible. A fix in the same upstream version is possibly installed, and one in a newer version is missing. An advisory counts for a package only when the security data API confirms that the fix is in that package. An advisory for a module that carries an older build of the package is left out, because its fix is in another package of the module.
+- **Not affected.** Red Hat states this for the newest version of a release. An older version of a release that moved to a newer one stays undetermined.
+- **Extended support.** Fixes for extended update or life-cycle support do not reach rebuilds. When there is no other fix, the CVE counts as unpatched there.
 
 A CVE is ruled out only when every possible release is fixed or not affected. Ruled-out CVEs stay in the report with the reason. A recheck without access to the records keeps the earlier verdicts.
 

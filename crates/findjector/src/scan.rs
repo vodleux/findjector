@@ -21,6 +21,7 @@ use crate::intel::Assessment;
 use crate::intel::IntelStore;
 use crate::intel::cache;
 use crate::intel::distro;
+use crate::intel::redhat;
 use crate::intel::update::{self, RefreshPlan, Source, refresh_for_scan};
 use crate::messages;
 use crate::net::dns::DnsResolver;
@@ -363,12 +364,18 @@ fn outdated_intel<'a>(
                 }
             }
             if let Some(banner) = distro::identify(version, &technology.signals) {
+                let server = banner
+                    .web_server
+                    .as_ref()
+                    .map(|_| redhat::WEB_SERVER.to_owned());
                 packages.extend(
                     product
-                        .source_packages(version)
+                        .packages(banner.family, version)
                         .into_iter()
+                        .flat_map(|package| [Some(package), server.clone()])
+                        .flatten()
                         .filter(|package| !store.has_fresh_distribution(banner.family, package))
-                        .map(|package| (banner.family, package)),
+                        .map(|package| (banner.family.publisher(), package)),
                 );
             }
         }

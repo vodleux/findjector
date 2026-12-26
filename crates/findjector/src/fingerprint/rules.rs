@@ -6,6 +6,7 @@ use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::Deserialize;
 
 use crate::fsio;
+use crate::intel::distro::Family;
 use crate::intel::version::VersionScheme;
 use crate::messages;
 
@@ -150,6 +151,7 @@ struct ProductDef {
     eol: Option<String>,
     #[serde(default)]
     source_package: Names,
+    rpm_package: Option<String>,
     #[serde(default)]
     scheme: SchemeDef,
     exact_components: Option<usize>,
@@ -188,6 +190,7 @@ pub struct Product {
     pub osv: Vec<(String, String)>,
     pub eol: Option<String>,
     pub source_packages: Vec<String>,
+    pub rpm_package: Option<String>,
     pub scheme: VersionScheme,
     pub exact_components: usize,
     pub version_note: Option<String>,
@@ -217,6 +220,14 @@ impl Product {
             .iter()
             .filter_map(|template| fill_template(template, version))
             .collect()
+    }
+
+    pub fn packages(&self, family: Family, version: &str) -> Vec<String> {
+        if family.publisher() == Family::RedHat {
+            self.rpm_package.iter().cloned().collect()
+        } else {
+            self.source_packages(version)
+        }
     }
 
     pub fn is_exact_version(&self, version: &str) -> bool {
@@ -373,6 +384,10 @@ fn valid_source_package(template: &str) -> bool {
         })
 }
 
+fn valid_rpm_package(name: &str) -> bool {
+    !name.contains('{') && valid_source_package(&name.replace('_', "-"))
+}
+
 fn valid_label(text: &str) -> bool {
     let count = text.chars().count();
     count > 0 && count <= MAX_NAME_CHARS && text.chars().all(|ch| !ch.is_control())
@@ -502,6 +517,13 @@ impl Builder {
         {
             return Err(invalid(file, messages::rule_bad_source_package(template)));
         }
+        if let Some(name) = product
+            .rpm_package
+            .as_ref()
+            .filter(|name| !valid_rpm_package(name))
+        {
+            return Err(invalid(file, messages::rule_bad_source_package(name)));
+        }
         if let Some(note) = &product.version_note
             && (note.chars().count() > MAX_NOTE_CHARS || note.chars().any(char::is_control))
         {
@@ -525,6 +547,7 @@ impl Builder {
             osv,
             eol: product.eol,
             source_packages,
+            rpm_package: product.rpm_package,
             scheme,
             exact_components,
             version_note: product.version_note,

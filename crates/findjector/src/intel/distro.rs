@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::intel::nvd::is_valid_cve_id;
 use crate::intel::osv::{OsvPackage, OsvRange};
-use crate::intel::{cpe, deb};
+use crate::intel::{cpe, deb, rpm};
+use crate::messages;
 use crate::report::model::SignalRecord;
 
 const MAX_VERSIONS_PER_RELEASE: usize = 4_096;
@@ -20,19 +21,81 @@ const TRACKED_SHARE: usize = 20;
 const DATE_CHARS: usize = 10;
 const ELLIPSIS: char = '…';
 const MARIADB_MARK: &str = "MariaDB-";
+const WEB_SERVER_MARK: &str = "Apache/";
+const FIPS_BUILD: &str = "-fips";
+const OLD_RED_HAT: &str = "red hat";
+const OLD_RED_HAT_SERVERS: &str = "2.2.";
+const RED_HAT_VENDORS: [&str; 7] = [
+    "redhat",
+    "centos",
+    "fedoraproject",
+    "rocky",
+    "rockylinux",
+    "resf",
+    "almalinux",
+];
 const OFFICIAL_REVISION: &str = r"^\d[\d.]*(?:(?:ubuntu|build)[\d.]+)?(?:~\d\d\.\d\d(?:\.\d+)*)?(?:\+esm\d+)?$|^\d[\d.]*(?:[+~]deb\d+u\d+)*$";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Family {
     Debian,
     Ubuntu,
+    RedHat,
+    CentOs,
+    CentOsStream,
+    Rocky,
+    Alma,
 }
+
+const SERVER_MARKS: [(&str, Family); 7] = [
+    ("red hat", Family::RedHat),
+    ("red hat enterprise linux", Family::RedHat),
+    ("centos", Family::CentOs),
+    ("centos stream", Family::CentOsStream),
+    ("rocky linux", Family::Rocky),
+    ("rocky", Family::Rocky),
+    ("almalinux", Family::Alma),
+];
 
 impl Family {
     pub fn name(self) -> &'static str {
         match self {
             Self::Debian => "Debian",
             Self::Ubuntu => "Ubuntu",
+            Self::RedHat => "Red Hat Enterprise Linux",
+            Self::CentOs => "CentOS",
+            Self::CentOsStream => "CentOS Stream",
+            Self::Rocky => "Rocky Linux",
+            Self::Alma => "AlmaLinux",
+        }
+    }
+
+    pub fn publisher(self) -> Self {
+        match self {
+            Self::Debian | Self::Ubuntu => self,
+            Self::RedHat | Self::CentOs | Self::CentOsStream | Self::Rocky | Self::Alma => {
+                Self::RedHat
+            }
+        }
+    }
+
+    pub fn is_rebuilt(self) -> bool {
+        self != Self::RedHat && self.publisher() == Self::RedHat
+    }
+
+    pub fn paid_channel(self) -> &'static str {
+        if self == Self::Ubuntu {
+            messages::UBUNTU_PRO
+        } else {
+            messages::EXTENDED_SUPPORT
+        }
+    }
+
+    pub fn compare_versions(self, left: &str, right: &str) -> Ordering {
+        if self.publisher() == Self::RedHat {
+            rpm::compare(left, right)
+        } else {
+            deb::compare(left, right)
         }
     }
 
@@ -52,6 +115,9 @@ impl Family {
             || match self {
                 Self::Debian => vendor == "debian",
                 Self::Ubuntu => vendor == "canonical",
+                Self::RedHat | Self::CentOs | Self::CentOsStream | Self::Rocky | Self::Alma => {
+                    RED_HAT_VENDORS.contains(&vendor)
+                }
             }
     }
 
@@ -65,8 +131,8 @@ impl Family {
 
     fn record_prefix(self) -> &'static str {
         match self {
-            Self::Debian => "DEBIAN-",
             Self::Ubuntu => "UBUNTU-",
+            _ => "DEBIAN-",
         }
     }
 }
@@ -75,6 +141,7 @@ impl Family {
 pub struct Banner {
     pub family: Family,
     pub installed: Option<String>,
+    pub web_server: Option<String>,
 }
 
 fn official(revision: &str) -> bool {
@@ -134,9 +201,42 @@ enum Shown {
     Nothing,
     Foreign,
     Package(Family, Option<String>),
+    Server(Family, String),
+}
+
+fn server_mark(text: &str) -> Option<(Family, &str)> {
+    text.match_indices(WEB_SERVER_MARK)
+        .find_map(|(index, mark)| {
+            let rest = text.get(index.checked_add(mark.len())?..)?;
+            let end = rest.find(|ch: char| !ch.is_ascii_digit() && ch != '.')?;
+            let (version, rest) = rest.split_at_checked(end)?;
+            let (name, _) = rest.strip_prefix(" (")?.split_once(')')?;
+            let (label, family) = SERVER_MARKS
+                .into_iter()
+                .find(|(label, _)| label.eq_ignore_ascii_case(name))?;
+            let plausible = label != OLD_RED_HAT || version.starts_with(OLD_RED_HAT_SERVERS);
+            (plausible && !version.is_empty()).then_some((family, version))
+        })
+}
+
+fn shown_with_server(signal: &SignalRecord, version: &str) -> Option<Shown> {
+    let evidence = signal.evidence.as_str();
+    let (family, server) = server_mark(evidence)?;
+    if signal.kind == "body" && server != version {
+        return Some(Shown::Nothing);
+    }
+    let tail = package_text(evidence, version)?.get(version.len()..)?;
+    Some(if tail.is_empty() || tail == FIPS_BUILD {
+        Shown::Server(family, server.to_owned())
+    } else {
+        Shown::Foreign
+    })
 }
 
 fn shown_in_response(signal: &SignalRecord, version: &str) -> Shown {
+    if let Some(shown) = shown_with_server(signal, version) {
+        return shown;
+    }
     let evidence = signal.evidence.as_str();
     let Some(word) = package_text(evidence, version) else {
         return Shown::Nothing;
@@ -212,18 +312,31 @@ pub fn identify(version: &str, signals: &[SignalRecord]) -> Option<Banner> {
             "greeting" => shown_in_greeting(signal.evidence.as_str(), version),
             _ => Shown::Nothing,
         };
-        let (family, installed) = match shown {
+        let banner = match shown {
             Shown::Nothing => continue,
             Shown::Foreign => return None,
-            Shown::Package(family, installed) => (family, installed),
+            Shown::Package(family, installed) => Banner {
+                family,
+                installed,
+                web_server: None,
+            },
+            Shown::Server(family, server) => Banner {
+                family,
+                installed: None,
+                web_server: Some(server),
+            },
         };
         match &mut found {
-            None => found = Some(Banner { family, installed }),
-            Some(known) if known.family != family => return None,
+            None => found = Some(banner),
+            Some(known)
+                if known.family != banner.family || known.web_server != banner.web_server =>
+            {
+                return None;
+            }
             Some(known) => {
                 if known.installed.is_none() {
-                    known.installed = installed;
-                } else if installed.is_some() && known.installed != installed {
+                    known.installed = banner.installed;
+                } else if banner.installed.is_some() && known.installed != banner.installed {
                     return None;
                 }
             }
@@ -654,17 +767,15 @@ impl PackageRecords {
 
     fn ships(&self, family: Family, name: &str, release: &Release, version: &str) -> bool {
         let same = |package: &String| deb::compare_upstream(version, package) == Ordering::Equal;
-        match family {
-            Family::Ubuntu => newest(release.versions.iter()).is_some_and(same),
-            Family::Debian => {
-                release.base.as_ref().is_some_and(same)
-                    || self
-                        .releases
-                        .values()
-                        .flat_map(|other| other.versions.iter())
-                        .any(|package| deb_release(package) == Some(name) && same(package))
-            }
+        if family == Family::Ubuntu {
+            return newest(release.versions.iter()).is_some_and(same);
         }
+        release.base.as_ref().is_some_and(same)
+            || self
+                .releases
+                .values()
+                .flat_map(|other| other.versions.iter())
+                .any(|package| deb_release(package) == Some(name) && same(package))
     }
 
     pub fn candidates(&self, banner: &Banner, version: &str) -> Vec<&str> {
@@ -726,7 +837,7 @@ impl PackageRecords {
         &self,
         cve: &str,
         published: Option<&str>,
-        releases: &[&str],
+        releases: &[impl AsRef<str>],
         version: &str,
         installed: Option<&str>,
     ) -> Option<Judgement> {
@@ -738,11 +849,11 @@ impl PackageRecords {
             record.tracked
                 || releases
                     .iter()
-                    .any(|release| record.releases.contains_key(*release))
+                    .any(|release| record.releases.contains_key(release.as_ref()))
         }) else {
             return releases
                 .iter()
-                .all(|release| self.tracked_on(release, &published))
+                .all(|release| self.tracked_on(release.as_ref(), &published))
                 .then(|| Judgement {
                     verdict: Verdict::NotListed,
                     releases: Vec::new(),
@@ -750,32 +861,15 @@ impl PackageRecords {
         };
         let states: Vec<(String, State)> = releases
             .iter()
+            .map(AsRef::as_ref)
             .map(|release| {
                 (
-                    (*release).to_owned(),
+                    release.to_owned(),
                     self.state(record, &published, release, version, installed),
                 )
             })
             .collect();
-        let any = |test: fn(&State) -> bool| states.iter().any(|(_, state)| test(state));
-        let unfixed = any(|state| matches!(state, State::Unfixed(_)));
-        let cleared = any(|state| matches!(state, State::Fixed(_) | State::NotAffected));
-        let perhaps = any(|state| matches!(state, State::PerhapsFixed(_)));
-        let unlisted = any(|state| matches!(state, State::NotListed));
-        let unknown = any(|state| matches!(state, State::NoRecord));
-        let verdict = if !(perhaps || unfixed || cleared) {
-            return None;
-        } else if unfixed && !(perhaps || cleared || unlisted) {
-            Verdict::Unpatched
-        } else if cleared && !(perhaps || unfixed || unlisted || unknown) {
-            Verdict::RuledOut
-        } else {
-            Verdict::Undetermined
-        };
-        Some(Judgement {
-            verdict,
-            releases: states,
-        })
+        Judgement::from_states(states)
     }
 }
 
@@ -785,6 +879,7 @@ pub enum State {
     PerhapsFixed(Fix),
     Fixed(Fix),
     NotAffected,
+    NotAffectedFrom(String),
     NotListed,
     NoRecord,
 }
@@ -801,6 +896,28 @@ pub enum Verdict {
 pub struct Judgement {
     pub verdict: Verdict,
     pub releases: Vec<(String, State)>,
+}
+
+impl Judgement {
+    pub fn from_states(releases: Vec<(String, State)>) -> Option<Self> {
+        let any = |test: fn(&State) -> bool| releases.iter().any(|(_, state)| test(state));
+        let unfixed = any(|state| matches!(state, State::Unfixed(_)));
+        let cleared = any(|state| matches!(state, State::Fixed(_) | State::NotAffected));
+        let perhaps =
+            any(|state| matches!(state, State::PerhapsFixed(_) | State::NotAffectedFrom(_)));
+        let unlisted = any(|state| matches!(state, State::NotListed));
+        let unknown = any(|state| matches!(state, State::NoRecord));
+        let verdict = if !(perhaps || unfixed || cleared) {
+            return None;
+        } else if unfixed && !(perhaps || cleared || unlisted) {
+            Verdict::Unpatched
+        } else if cleared && !(perhaps || unfixed || unlisted || unknown) {
+            Verdict::RuledOut
+        } else {
+            Verdict::Undetermined
+        };
+        Some(Self { verdict, releases })
+    }
 }
 
 #[cfg(test)]
@@ -820,6 +937,7 @@ mod tests {
         Banner {
             family,
             installed: installed.map(str::to_owned),
+            web_server: None,
         }
     }
 
@@ -873,7 +991,7 @@ mod tests {
             ("8.1.2", "X-Powered-By: PHP/8.1.2-1ubuntu2.1…", None),
             ("2.4.5", "Server: Apache/2.4.52 (Ubuntu)", None),
             ("2.4.52", "Server: Apache (Ubuntu)", None),
-            ("2.4.57", "Server: Apache/2.4.57 (Rocky Linux)", None),
+            ("2.4.58", "Server: Apache/2.4.58 (openSUSE)", None),
             ("1.18.0", "Server: nginx/1.18.0", None),
         ] {
             assert_eq!(
@@ -891,6 +1009,7 @@ mod tests {
             Some(Banner {
                 family,
                 installed: (!installed.is_empty()).then(|| installed.to_owned()),
+                web_server: None,
             })
         };
         for (version, text, expected) in [
@@ -1015,6 +1134,142 @@ mod tests {
         ] {
             assert!(!Family::Ubuntu.excluded_by(&open), "{open:?}");
         }
+    }
+
+    #[test]
+    fn the_red_hat_family_is_read_from_the_web_server() {
+        let signal = |kind: &str, evidence: &str| SignalRecord {
+            kind: kind.to_owned(),
+            url: SafeText::from_trusted("https://example.com/"),
+            evidence: SafeText::from_untrusted(evidence),
+        };
+        let centos = "Server: Apache/2.4.6 (CentOS) OpenSSL/1.0.2k-fips PHP/5.4.16";
+        for (version, evidence, expected) in [
+            ("2.4.6", centos, Some((Family::CentOs, "2.4.6"))),
+            ("1.0.2k", centos, Some((Family::CentOs, "2.4.6"))),
+            ("5.4.16", centos, Some((Family::CentOs, "2.4.6"))),
+            ("5.4", centos, None),
+            (
+                "5.16.3",
+                "Server: Apache/2.4.6 (CentOS) mod_perl/2.0.11 Perl/v5.16.3",
+                Some((Family::CentOs, "2.4.6")),
+            ),
+            (
+                "2.4.37",
+                "Server: Apache/2.4.37 (centos)",
+                Some((Family::CentOs, "2.4.37")),
+            ),
+            (
+                "2.4.6",
+                "Server: Apache/2.4.6 (CentOS) (Release 99.el7.centos.1)",
+                Some((Family::CentOs, "2.4.6")),
+            ),
+            (
+                "2.4.62",
+                "Server: Apache/2.4.62 (CentOS Stream)",
+                Some((Family::CentOsStream, "2.4.62")),
+            ),
+            (
+                "3.5.10",
+                "Server: Apache/2.4.62 (Red Hat Enterprise Linux) OpenSSL/3.5.10",
+                Some((Family::RedHat, "2.4.62")),
+            ),
+            (
+                "2.2.15",
+                "Server: Apache/2.2.15 (Red Hat)",
+                Some((Family::RedHat, "2.2.15")),
+            ),
+            (
+                "2.4.57",
+                "Server: Apache/2.4.57 (Red Hat) mod_jk/1.2.50",
+                None,
+            ),
+            (
+                "2.4.37",
+                "Server: Apache/2.4.37 (Rocky Linux) OpenSSL/1.1.1k",
+                Some((Family::Rocky, "2.4.37")),
+            ),
+            (
+                "2.4.37",
+                "Server: Apache/2.4.37 (rocky)",
+                Some((Family::Rocky, "2.4.37")),
+            ),
+            (
+                "2.4.62",
+                "Server: Apache/2.4.62 (AlmaLinux)",
+                Some((Family::Alma, "2.4.62")),
+            ),
+            (
+                "7.4.33",
+                "Server: Apache/2.4.6 (CentOS) PHP/7.4.33-rc1",
+                None,
+            ),
+            ("2.4.6", "Server: Apache/2.4.6 () PHP/5.4.16", None),
+            ("2.4.58", "Server: Apache/2.4.58 (Amazon Linux)", None),
+            ("2.4.58", "Server: Apache/2.4.58 (Fedora Linux)", None),
+            ("2.4.6", "Server: Apache/2.4.6 (CentOS", None),
+            ("2.4.6", "Server: Apache/ (CentOS) x/2.4.6", None),
+        ] {
+            assert_eq!(
+                identify(version, &[signal("header", evidence)])
+                    .map(|found| (found.family, found.web_server)),
+                expected.map(|(family, server)| (family, Some(server.to_owned()))),
+                "{version} {evidence}"
+            );
+        }
+        let page = signal(
+            "body",
+            "Apache/2.4.6 (CentOS) Server at example.com Port 443",
+        );
+        let powered = signal("header", "X-Powered-By: PHP/5.4.16");
+        let found = |version: &str, signals: &[SignalRecord]| {
+            identify(version, signals).map(|banner| banner.family)
+        };
+        assert_eq!(
+            found("2.4.6", std::slice::from_ref(&page)),
+            Some(Family::CentOs)
+        );
+        assert_eq!(
+            found("2.4.6", &[page.clone(), signal("header", centos)]),
+            Some(Family::CentOs)
+        );
+        assert_eq!(found("5.4.16", std::slice::from_ref(&powered)), None);
+        assert_eq!(
+            found("5.4.16", &[powered, signal("header", centos)]),
+            Some(Family::CentOs)
+        );
+        assert_eq!(
+            found(
+                "2.4.6",
+                &[
+                    page.clone(),
+                    signal("header", "Server: Apache/2.4.6 (Rocky Linux)")
+                ]
+            ),
+            None
+        );
+        assert_eq!(
+            found(
+                "2.4.6",
+                &[page, signal("header", "Server: Apache/2.4.6 (Ubuntu)")]
+            ),
+            None
+        );
+        for family in [
+            Family::RedHat,
+            Family::CentOs,
+            Family::CentOsStream,
+            Family::Rocky,
+            Family::Alma,
+        ] {
+            assert_eq!(family.publisher(), Family::RedHat);
+            assert_eq!(family.is_rebuilt(), family != Family::RedHat);
+        }
+        assert!(!Family::Debian.is_rebuilt());
+        assert_eq!(
+            Family::Rocky.compare_versions("2.4.57-11.el9_4", "2.4.57-8.el9"),
+            Ordering::Greater
+        );
     }
 
     #[test]

@@ -7,7 +7,6 @@ use serde::de::DeserializeOwned;
 use crate::fingerprint::rules::Product;
 use crate::fingerprint::wordpress::ExtensionKind;
 use crate::intel::cache::{self, CacheStore};
-use crate::intel::deb;
 use crate::intel::distro::{Banner, Family, Judgement, PackageRecords, State, Verdict};
 use crate::intel::eol::{self, EolResponse, EolResult};
 use crate::intel::epss::{self, EpssValue};
@@ -16,6 +15,7 @@ use crate::intel::kev::{self, KevCatalog, KevEntry};
 use crate::intel::matcher;
 use crate::intel::nvd::{self, NvdResponse, NvdVulnerability};
 use crate::intel::osv::{self, OsvResponse, OsvVulnerability};
+use crate::intel::redhat::{self, Installation, RedHatRecords};
 use crate::intel::version::{Version, VersionScheme};
 use crate::intel::wpvuln::{self, WpExtension, WpResponse, WpVulnerability};
 use crate::messages;
@@ -28,7 +28,7 @@ use crate::sanitize::SafeText;
 
 const SUMMARY_CHARS: usize = 500;
 const TITLE_CHARS: usize = 200;
-const MAX_FINDINGS_PER_TECHNOLOGY: usize = 200;
+const MAX_FINDINGS_PER_TECHNOLOGY: usize = 1_000;
 
 pub struct Assessment {
     pub cpe: Option<String>,
@@ -38,6 +38,50 @@ pub struct Assessment {
     pub complete: bool,
     pub package: Option<DistributionPackage>,
     pub findings: Vec<CveFinding>,
+}
+
+enum PackageEvidence {
+    Tracker {
+        records: Arc<PackageRecords>,
+        releases: Vec<String>,
+        installed: Option<String>,
+    },
+    RedHat {
+        records: Arc<RedHatRecords>,
+        lines: Vec<String>,
+        installation: Installation,
+    },
+}
+
+impl PackageEvidence {
+    fn releases(&self) -> &[String] {
+        match self {
+            Self::Tracker { releases, .. } => releases,
+            Self::RedHat { lines, .. } => lines,
+        }
+    }
+
+    fn installed(&self) -> Option<&str> {
+        match self {
+            Self::Tracker { installed, .. } => installed.as_deref(),
+            Self::RedHat { .. } => None,
+        }
+    }
+
+    fn judge(&self, cve: &str, published: Option<&str>, version: &str) -> Option<Judgement> {
+        match self {
+            Self::Tracker {
+                records,
+                releases,
+                installed,
+            } => records.judge(cve, published, releases, version, installed.as_deref()),
+            Self::RedHat {
+                records,
+                lines,
+                installation,
+            } => records.judge(cve, lines, version, *installation),
+        }
+    }
 }
 
 type Memo<T> = Mutex<BTreeMap<String, Option<Arc<T>>>>;
@@ -58,6 +102,7 @@ pub struct IntelStore {
     eol: Memo<EolResult>,
     wordpress: Memo<WpExtension>,
     distribution: Memo<PackageRecords>,
+    red_hat: Memo<RedHatRecords>,
     notes: Mutex<Vec<String>>,
 }
 
@@ -103,6 +148,7 @@ impl IntelStore {
             eol: Memo::default(),
             wordpress: Memo::default(),
             distribution: Memo::default(),
+            red_hat: Memo::default(),
             notes: Mutex::default(),
         }
     }
@@ -168,12 +214,14 @@ impl IntelStore {
     }
 
     pub fn source_status(&self) -> Vec<IntelSourceStatus> {
+        let mut packages = used_files(&self.distribution);
+        packages.extend(used_files(&self.red_hat));
         let used = BTreeMap::from([
             ("nvd", used_files(&self.nvd)),
             ("osv", used_files(&self.osv)),
             ("eol", used_files(&self.eol)),
             (cache::WPVULNERABILITY, used_files(&self.wordpress)),
-            (cache::DISTRIBUTION, used_files(&self.distribution)),
+            (cache::DISTRIBUTION, packages),
         ]);
         self.cache
             .as_ref()
@@ -278,11 +326,20 @@ impl IntelStore {
         )
     }
 
+    fn red_hat_records(&self, package: &str) -> Option<Arc<RedHatRecords>> {
+        self.load(
+            &self.red_hat,
+            cache::DISTRIBUTION,
+            cache::osv_file_name(Family::RedHat.name(), package),
+            |parsed: RedHatRecords| (!parsed.lines.is_empty()).then_some(parsed),
+        )
+    }
+
     fn has_distribution(&self, family: Family, package: &str) -> bool {
         self.cache.as_ref().is_some_and(|cache| {
             cache.has_file(
                 cache::DISTRIBUTION,
-                &cache::osv_file_name(family.name(), package),
+                &cache::osv_file_name(family.publisher().name(), package),
             )
         })
     }
@@ -291,7 +348,7 @@ impl IntelStore {
         self.cache.as_ref().is_some_and(|cache| {
             cache.is_fresh(
                 cache::DISTRIBUTION,
-                &cache::osv_file_name(family.name(), package),
+                &cache::osv_file_name(family.publisher().name(), package),
             )
         })
     }
@@ -597,6 +654,46 @@ impl IntelStore {
         }
     }
 
+    fn package_evidence(
+        &self,
+        banner: &Banner,
+        name: &str,
+        version: &str,
+    ) -> Option<PackageEvidence> {
+        if let Some(server) = &banner.web_server {
+            let servers = self.red_hat_records(redhat::WEB_SERVER)?;
+            let records = self.red_hat_records(name)?;
+            let lines = records.candidates(version, &servers.majors(server));
+            let vendor_built = [redhat::WEB_SERVER, redhat::CRYPTO_LIBRARY].contains(&name);
+            return (!lines.is_empty()).then(|| PackageEvidence::RedHat {
+                lines,
+                installation: Installation {
+                    rebuilt: banner.family.is_rebuilt(),
+                    keeps_fixes: vendor_built && banner.family != Family::CentOsStream,
+                },
+                records,
+            });
+        }
+        let records = self.package_records(banner.family, name)?;
+        let banner = Banner {
+            installed: banner
+                .installed
+                .as_deref()
+                .and_then(|installed| records.package_version(installed)),
+            ..banner.clone()
+        };
+        let releases: Vec<String> = records
+            .candidates(&banner, version)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        (!releases.is_empty()).then_some(PackageEvidence::Tracker {
+            releases,
+            installed: banner.installed,
+            records,
+        })
+    }
+
     fn judge_package(
         &self,
         banner: &Banner,
@@ -605,28 +702,12 @@ impl IntelStore {
         elsewhere: &BTreeSet<String>,
         findings: &mut Vec<CveFinding>,
     ) -> Option<DistributionPackage> {
-        let records = self.package_records(banner.family, name)?;
-        let banner = Banner {
-            family: banner.family,
-            installed: banner
-                .installed
-                .as_deref()
-                .and_then(|installed| records.package_version(installed)),
-        };
-        let releases = records.candidates(&banner, version);
-        if releases.is_empty() {
-            return None;
-        }
+        let evidence = self.package_evidence(banner, name, version)?;
+        let releases = evidence.releases();
         let mut ruled_out = Vec::new();
         findings.retain_mut(|finding| {
             let published = finding.published.as_ref().map(SafeText::as_str);
-            let judgement = records.judge(
-                finding.cve.as_str(),
-                published,
-                &releases,
-                version,
-                banner.installed.as_deref(),
-            );
+            let judgement = evidence.judge(finding.cve.as_str(), published, version);
             let unrecorded = judgement
                 .as_ref()
                 .is_none_or(|judgement| judgement.verdict == Verdict::NotListed);
@@ -677,7 +758,7 @@ impl IntelStore {
                 .iter()
                 .map(|release| SafeText::from_untrusted(release))
                 .collect(),
-            installed: banner.installed.as_deref().map(SafeText::from_untrusted),
+            installed: evidence.installed().map(SafeText::from_untrusted),
             ruled_out,
         })
     }
@@ -782,7 +863,7 @@ impl IntelStore {
         if cached == 0 {
             return partial(messages::NVD_CACHE_MISSING_NOTE);
         }
-        let names = product.source_packages(text);
+        let names = banner.map_or_else(Vec::new, |banner| product.packages(banner.family, text));
         let package = banner.and_then(|banner| {
             names
                 .iter()
@@ -803,7 +884,11 @@ impl IntelStore {
         let truncated = findings.len() > MAX_FINDINGS_PER_TECHNOLOGY;
         findings.truncate(MAX_FINDINGS_PER_TECHNOLOGY);
         let mut remarks = match (&package, findings.is_empty(), distro) {
-            (Some(package), _, _) => vec![package_remark(package, &findings)],
+            (Some(package), _, _) => vec![package_remark(
+                banner.map_or(Family::Debian, |banner| banner.family),
+                package,
+                &findings,
+            )],
             (None, true, _) => vec![messages::NO_MATCHING_CVE_NOTE.to_owned()],
             (None, false, true) => vec![messages::CVE_DISTRO_NOTE.to_owned()],
             (None, false, false) => vec![messages::CVE_FOUND_NOTE.to_owned()],
@@ -815,10 +900,18 @@ impl IntelStore {
             && let Some(banner) = banner
             && let Some(name) = names
                 .iter()
+                .map(String::as_str)
+                .chain(
+                    banner
+                        .web_server
+                        .as_ref()
+                        .filter(|_| !names.is_empty())
+                        .map(|_| redhat::WEB_SERVER),
+                )
                 .find(|name| !self.has_distribution(banner.family, name))
         {
             remarks.push(messages::package_records_missing(
-                banner.family.name(),
+                banner.family.publisher().name(),
                 name,
             ));
         }
@@ -840,6 +933,14 @@ fn release_fix((release, state): &(String, State)) -> ReleaseFix {
         State::PerhapsFixed(fix) => (ReleaseFixState::PerhapsFixed, Some(fix)),
         State::Fixed(fix) => (ReleaseFixState::Fixed, Some(fix)),
         State::NotAffected => (ReleaseFixState::NotAffected, None),
+        State::NotAffectedFrom(version) => {
+            return ReleaseFix {
+                release: SafeText::from_untrusted(release),
+                state: ReleaseFixState::PerhapsFixed,
+                fixed_in: Some(SafeText::from_untrusted(version)),
+                paid: false,
+            };
+        }
         State::NotListed | State::NoRecord => (ReleaseFixState::NoRecord, None),
     };
     ReleaseFix {
@@ -861,19 +962,27 @@ fn release_details(family: Family, judgement: &Judgement) -> String {
                 State::Unfixed(fix) | State::PerhapsFixed(fix) | State::Fixed(fix) => {
                     fix.fixed.as_ref().map_or_else(
                         || messages::release_without_fix(fix.unimportant),
-                        |version| messages::release_fixed_in(version, fix.paid),
+                        |version| {
+                            let channel = if fix.paid { family.paid_channel() } else { "" };
+                            messages::release_fixed_in(version, channel)
+                        },
                     )
                 }
                 State::NotAffected => messages::RELEASE_NOT_AFFECTED.to_owned(),
+                State::NotAffectedFrom(version) => messages::release_not_affected_from(version),
                 State::NotListed | State::NoRecord => messages::RELEASE_WITHOUT_RECORD.to_owned(),
             };
-            format!("{} {release}: {text}", family.name())
+            format!("{} {release}: {text}", family.publisher().name())
         })
         .collect();
     parts.join(", ")
 }
 
-fn package_remark(package: &DistributionPackage, findings: &[CveFinding]) -> String {
+fn package_remark(
+    family: Family,
+    package: &DistributionPackage,
+    findings: &[CveFinding],
+) -> String {
     let count = |status: PackageFixStatus| {
         findings
             .iter()
@@ -890,12 +999,13 @@ fn package_remark(package: &DistributionPackage, findings: &[CveFinding]) -> Str
         .iter()
         .filter_map(|finding| finding.package_fix.as_ref())
         .flat_map(|fix| fix.releases.iter())
+        .filter(|fix| !(fix.paid && family.is_rebuilt()))
     {
         if let Some(version) = &fix.fixed_in {
             let known = newest
                 .entry(fix.release.as_str())
                 .or_insert_with(|| version.as_str());
-            if deb::compare(version.as_str(), known) == std::cmp::Ordering::Greater {
+            if family.compare_versions(version.as_str(), known) == std::cmp::Ordering::Greater {
                 *known = version.as_str();
             }
         }
@@ -1119,6 +1229,7 @@ mod tests {
         Banner {
             family: Family::Ubuntu,
             installed: installed.map(str::to_owned),
+            web_server: None,
         }
     }
 
@@ -1175,6 +1286,111 @@ mod tests {
                 .iter()
                 .all(|row| row.source.as_str() != cache::DISTRIBUTION || !row.available)
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn red_hat_records_need_the_release_of_the_web_server() {
+        let (store, root) = store_with_fixture();
+        let cache = CacheStore::open(root.clone()).unwrap();
+        let write = |package: &str, text: &str| {
+            cache
+                .write_file(
+                    cache::DISTRIBUTION,
+                    &cache::osv_file_name(Family::RedHat.name(), package),
+                    text.as_bytes(),
+                )
+                .unwrap();
+        };
+        let assess = |store: &IntelStore, family: Family, server: &str, version: &str| {
+            store.assess(
+                &php(),
+                Some(version),
+                Confidence::Medium,
+                true,
+                Some(&Banner {
+                    family,
+                    installed: None,
+                    web_server: Some(server.to_owned()),
+                }),
+            )
+        };
+        let missing = assess(&store, Family::CentOs, "2.4.6", "7.4.3");
+        assert!(missing.package.is_none());
+        assert!(
+            missing
+                .vulnerability_note
+                .as_str()
+                .ends_with("Red Hat Enterprise Linux package records for php are not cached")
+        );
+        write(
+            "php",
+            r#"{"lines":{"7":["5.4.16"],"8 php:7.4":["7.4.3","7.4.33"]},"cves":{
+                "CVE-2024-4577":{"8 php:7.4":{"fixes":["7.4.3-9.module+el8.1.0+1+a"]}}}}"#,
+        );
+        let store = IntelStore::open(&root);
+        assert!(
+            assess(&store, Family::Rocky, "2.4.37", "7.4.3")
+                .vulnerability_note
+                .as_str()
+                .ends_with("Red Hat Enterprise Linux package records for httpd are not cached")
+        );
+        write(
+            "httpd",
+            r#"{"lines":{"7":["2.4.6"],"8 httpd:2.4":["2.4.37"]}}"#,
+        );
+        let store = IntelStore::open(&root);
+        let found = assess(&store, Family::Rocky, "2.4.37", "7.4.3");
+        assert_eq!(
+            found.findings[0].caveats[0].as_str(),
+            "a package update may already have fixed this (Red Hat Enterprise Linux 8 php:7.4: fixed in 7.4.3-9.module+el8.1.0+1+a)"
+        );
+        assert_eq!(
+            found.vulnerability_note.as_str(),
+            "package php on Rocky Linux 8 php:7.4: 1 possibly fixed by an update; all available fixes are in 7.4.3-9.module+el8.1.0+1+a or later"
+        );
+        let newer = assess(&store, Family::Rocky, "2.4.37", "7.4.33");
+        assert_eq!(
+            newer.findings[0].package_fix.as_ref().unwrap().status,
+            PackageFixStatus::Undetermined
+        );
+        write(
+            "php",
+            r#"{"lines":{"7":["7.4.3"]},"cves":{
+                "CVE-2024-4577":{"7":{"extended":["7.4.3-9.el7_9.1"]}}}}"#,
+        );
+        let extended = IntelStore::open(&root);
+        let note = |family: Family| {
+            let found = assess(&extended, family, "2.4.6", "7.4.3");
+            (
+                found.findings[0].package_fix.as_ref().unwrap().status,
+                found.vulnerability_note.as_str().to_owned(),
+            )
+        };
+        assert_eq!(
+            note(Family::CentOs),
+            (
+                PackageFixStatus::Unpatched,
+                "package php on CentOS 7: 1 without the fix".to_owned()
+            )
+        );
+        assert_eq!(
+            note(Family::RedHat),
+            (
+                PackageFixStatus::Undetermined,
+                "package php on Red Hat Enterprise Linux 7: 1 possibly fixed by an update; all available fixes are in 7.4.3-9.el7_9.1 or later".to_owned()
+            )
+        );
+        for (family, server) in [(Family::CentOs, "2.4.6"), (Family::Alma, "2.4.62")] {
+            let elsewhere = assess(&store, family, server, "7.4.3");
+            assert!(elsewhere.package.is_none(), "{server}");
+            assert_eq!(
+                elsewhere.findings[0].caveats[0].as_str(),
+                messages::CAVEAT_BACKPORT
+            );
+        }
+        assert!(store.has_fresh_distribution(Family::Alma, "httpd"));
+        assert!(!store.has_fresh_distribution(Family::Debian, "httpd"));
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.0 (2026-12-26)
+
+### Added
+- Package records for Red Hat Enterprise Linux, CentOS, Rocky Linux and AlmaLinux. When Apache names one of them in its version banner, the CVEs of Apache, OpenSSL and the modules in the same banner are checked against Red Hat's own statements: CVEs that the package does not have are ruled out and listed with the reason, and every other CVE says whether the fix is missing, possibly installed or not released.
+- The release is recognised from the Apache version, so a PHP or OpenSSL version that this release never shipped is not judged.
+- Fixes that Red Hat sells only with extended support are marked. For CentOS, Rocky Linux and AlmaLinux, which do not get them, such a CVE counts as unpatched.
+- `rpm_package` in fingerprint rules and `sources.redhat` in the configuration file.
+
+### Changed
+- A technology keeps up to 1,000 matching CVEs instead of 200. Old PHP versions have more than 200, and the ones that were cut off looked new in a later recheck.
+
+### Fixed
+- `findjector recheck` with incomplete data could bring back CVEs that the package records had ruled out.
+
 ## 0.6.0 (2026-12-26)
 
 ### Added

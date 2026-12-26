@@ -9,7 +9,7 @@ Findjector talks to systems that may be hostile. This document lists what it def
 | Target responses (headers, bodies, redirects, DNS) | Hostile | Size caps, scope checks, sanitisation, linear-time parsing |
 | Service greetings and replies | Hostile | At most 4 KiB and a few seconds per port, bounds-checked parsers, sanitisation |
 | Passive sources (crt.sh, CertSpotter, Wayback Machine) | Untrusted data | Names and archived URLs filtered to the target scope; names validated as hostnames |
-| Intel feeds (NVD, OSV, KEV, EPSS, Exploit-DB, endoflife.date, WPVulnerability, Debian and Ubuntu package records) | Untrusted data from fixed HTTPS endpoints | TLS always verified, size caps, schema validation, CVE identifier validation |
+| Intel feeds (NVD, OSV, KEV, EPSS, Exploit-DB, endoflife.date, WPVulnerability, Debian, Ubuntu and Red Hat package records) | Untrusted data from fixed HTTPS endpoints | TLS always verified, size caps, schema validation, CVE identifier validation |
 | Reports and checkpoints read back (`diff`, `recheck`, `--resume`) | Untrusted files | Size caps, schema version check, every text field re-sanitised, links rebuilt from validated identifiers |
 | Session (`--cookie`, `--header`) | Secret of the operator | Sent only to the origins it belongs to, hidden in every response before analysis, never logged, saved in a checkpoint or reported |
 | External rule files (`--rules`) | Operator supplied | Strict schema, compiled-size limits, same-origin probe paths only |
@@ -172,6 +172,14 @@ A ninth review covered scans with a session before 0.6.0, with WordPress and Dja
 | Sign-in pages | WordPress starts another session when a signed-in user opens the login page | Sign-in pages are not opened with the session |
 | Page labels | Public feeds counted as pages that open without a login although they are only linked behind it | A page counts only when it was reached through a page that needs the login |
 
+A tenth review covered the Red Hat package records before 0.7.0. Apache packages of CentOS 7, Rocky Linux 8, 9.1 and 10 and Red Hat Enterprise Linux 9 were installed and scanned, together with banners of 19 other version combinations. All 405 CVEs that were ruled out agree with the VEX documents that Red Hat publishes separately, and the version ordering agrees with `rpm` in 120,000 comparisons.
+
+| Area | Problem | Fix |
+| --- | --- | --- |
+| Module advisories | An advisory for a module names every package in it, also those it did not change, so a fix for `mod_http2` looked like a fix for Apache | A repeated build is not a fix; the CVE stays without a verdict |
+| Rebuilds | Fixes for extended support were offered to CentOS and Rocky Linux, which never receive them | Such a CVE counts as unpatched there |
+| Recheck | With incomplete data, CVEs that the package records had ruled out came back from the earlier report | The exclusion wins |
+
 ## Operator responsibilities
 
 - Only scan systems you are authorised to test. A domain target includes every subdomain, and some subdomains may point to third-party infrastructure.
@@ -179,5 +187,5 @@ A ninth review covered scans with a session before 0.6.0, with WordPress and Dja
 - A session lets Findjector open whatever that user can open. Use an account made for the scan with few rights, sign it out afterwards, and pass the session as `@FILE`: a value on the command line is visible in the process list and stays in the shell history.
 - `--allow-private` lets Findjector reach internal networks from the machine it runs on. Use it only for lab targets.
 - Reports describe a target's weaknesses. Store and share them accordingly.
-- Debian and Ubuntu package records can remove CVEs from the findings. The removed CVEs are listed in the report with the reason, so you can check them.
+- Package records of a distribution can remove CVEs from the findings. The removed CVEs are listed in the report with the reason, so you can check them.
 - The intel cache decides which CVEs are reported. Protect the cache directory from other users (it is created with mode 0700).

@@ -35,6 +35,6 @@ toml = { version = "1.2", default-features = false, features = ["parse", "serde"
 url = "2.5"
 
 [dev-dependencies]
-hostile-target = { path = "../hostile-target", version = "0.6.0" }
+hostile-target = { path = "../hostile-target", version = "0.7.0" }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros"] }

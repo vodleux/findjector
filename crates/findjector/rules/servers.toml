@@ -4,6 +4,7 @@ name = "PHP"
 category = "language"
 cpe = ["php:php"]
 source_package = "php{major}.{minor}"
+rpm_package = "php"
 eol = "php"
 exact_components = 3
 
@@ -44,6 +45,7 @@ name = "Apache HTTP Server"
 category = "web_server"
 cpe = ["apache:http_server"]
 source_package = "apache2"
+rpm_package = "httpd"
 eol = "apache-http-server"
 exact_components = 3
 
@@ -203,6 +205,7 @@ name = "OpenSSL"
 category = "library"
 cpe = ["openssl:openssl"]
 source_package = "openssl"
+rpm_package = "openssl"
 eol = "openssl"
 scheme = "openssl"
 exact_components = 3
@@ -429,6 +432,7 @@ name = "mod_perl"
 category = "web_server_module"
 cpe = ["apache:mod_perl"]
 source_package = "libapache2-mod-perl2"
+rpm_package = "mod_perl"
 exact_components = 3
 
 [[rule]]
@@ -444,6 +448,7 @@ name = "Perl"
 category = "language"
 cpe = ["perl:perl"]
 source_package = "perl"
+rpm_package = "perl"
 eol = "perl"
 exact_components = 3
 
@@ -460,6 +465,7 @@ name = "mod_wsgi"
 category = "web_server_module"
 cpe = ["modwsgi:mod_wsgi"]
 source_package = "mod-wsgi"
+rpm_package = "mod_wsgi"
 exact_components = 3
 
 [[rule]]

@@ -17,7 +17,7 @@ It is a single self-contained binary written in Rust, statically linked on Linux
 - **Per-directory soft-404 detection.** Each directory is probed with random names, and the responses are fingerprinted by structure (tag sequence, text shape, status, redirect target), not just by size. Catch-all pages that answer `200 OK` for everything are suppressed, while real pages that only look similar are kept.
 - **Versions you can trust.** Versions are compared numerically per product (OpenSSL letter releases included). Partial versions, conflicting signals and distribution banners lower the confidence, and low-confidence or unknown versions never produce CVE claims.
 - **Honest vulnerability language.** A finding says *potentially affected* and shows the exact NVD configuration or OSV advisory range that matched. Unbounded "all versions" records are ignored, and products whose version string does not identify a release (such as the CLR number in `X-AspNet-Version`) say so instead of guessing.
-- **Debian and Ubuntu fixes taken into account.** Distributions fix a CVE without changing the version a server shows. When a banner or an SSH greeting names Debian or Ubuntu, Findjector checks the distribution's own records: CVEs its package does not have are ruled out, and the rest say whether the fix is missing, possibly installed or not released yet. Other distributions get a backport warning.
+- **Distribution fixes taken into account.** Distributions fix a CVE without changing the version a server shows. When a banner or an SSH greeting names Debian or Ubuntu, or an Apache banner names Red Hat Enterprise Linux, CentOS, Rocky Linux or AlmaLinux, Findjector checks the distribution's own records: CVEs its package does not have are ruled out, and the rest say whether the fix is missing, possibly installed or not released yet. Other distributions get a backport warning.
 - **Front-end libraries matched precisely.** jQuery, Bootstrap, AngularJS, React, Vue, Lodash and other packages are matched against OSV advisories by exact semantic version, which catches advisories NVD does not map to a CPE.
 - **WordPress extensions included.** Detected plugins and themes are matched by slug and version against WPVulnerability, without an API key. Extensions the database does not know are reported as not checked, never as clean.
 - **Prioritised, not just listed.** Findings are ordered by CISA KEV status, then EPSS, then CVSS, and CVEs the distribution does not list for its package come last, with Exploit-DB references for context only.
@@ -31,9 +31,9 @@ It is a single self-contained binary written in Rust, statically linked on Linux
 Every release ships static Linux binaries (x86_64 and aarch64, musl) and macOS binaries (Intel and Apple silicon) with SHA-256 checksums, a CycloneDX SBOM and Sigstore build provenance. Verify a download before running it:
 
 ```sh
-gh attestation verify findjector-v0.6.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify findjector-v0.7.0-x86_64-unknown-linux-musl.tar.gz \
   --repo vodleux/findjector \
-  --source-ref refs/tags/v0.6.0 \
+  --source-ref refs/tags/v0.7.0 \
   --signer-workflow vodleux/findjector/.github/workflows/release.yml
 ```
 
@@ -159,7 +159,7 @@ Exit codes: `0` success, `1` error, `2` usage error, `3` findings at or above `-
 8. **Exposures.** Content-verified checks for leaked repositories, environment files, backups, dumps, keys, diagnostics pages, open administration APIs and directory listings.
 9. **More hosts.** Host names referenced by the scanned pages, scripts, headers, redirects and certificates are resolved and scanned in further rounds (three by default).
 10. **Subdomain takeover.** Dangling CNAMEs and unclaimed-resource pages on 15 hosting providers, reported as candidates only.
-11. **Intel.** Exact-version matching against NVD configurations, OSV advisories and WPVulnerability records, checked against Debian and Ubuntu package records where a banner names them, and enriched with KEV, EPSS, Exploit-DB references and end-of-life status.
+11. **Intel.** Exact-version matching against NVD configurations, OSV advisories and WPVulnerability records, checked against the package records of Debian, Ubuntu and Red Hat where a banner names the distribution, and enriched with KEV, EPSS, Exploit-DB references and end-of-life status.
 12. **Reports.** JSON (schema version 3), Markdown, self-contained HTML, SARIF 2.1.0 and CSV, plus an optional JSON Lines stream.
 
 ## Reading the results
@@ -168,7 +168,7 @@ On a terminal, a scan shows one animated status line per stage (subdomain discov
 
 - **Confidence.** `high` means the same exact version was seen in at least two independent places. `medium` means one exact signal or a distribution banner. `low` means a partial version, conflicting versions or no version at all. Only `medium` and `high` versions are matched against CVEs.
 - **Potentially affected.** The detected version falls inside a published affected range. Configuration-dependent records list their conditions, including records for a single build such as Windows, and records NVD has not finished analysing are marked.
-- **Distro fix** appears when a banner names Debian or Ubuntu. `missing`: the detected package does not contain the released fix. `none yet`: the distribution has released no fix. `possible`: the fix was released without changing the visible version, so check the installed package; the report names the version that contains it. `not listed`: the distribution tracks the package but lists no such CVE for it, which usually means its build is not affected.
+- **Distro fix** appears when a banner names Debian, Ubuntu, Red Hat Enterprise Linux, CentOS, Rocky Linux or AlmaLinux. `missing`: the detected package does not contain the released fix. `none yet`: the distribution has released no fix. `possible`: the fix was released without changing the visible version, so check the installed package; the report names the version that contains it. On the Red Hat family, where banners never show the package release, `rpm -q --changelog httpd | grep CVE-2024-38474` tells whether a fix is installed. `not listed`: the distribution tracks the package but lists no such CVE for it, which usually means its build is not affected.
 - **Open ports.** A service with a question mark is only the usual one for that port: it accepted the connection but did not identify itself. Databases, Remote Desktop, SMB, VNC and Telnet that answer are posture findings, and so are Redis, Memcached, ZooKeeper and VNC servers that answer without a login.
 - **Exploit references** come from Exploit-DB and are links only. Findjector never downloads or runs them.
 - **Takeover candidates** and **exposures** describe what was observed. Confirm them by hand before you report them.

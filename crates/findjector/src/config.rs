@@ -118,6 +118,7 @@ struct FileSources {
     exploitdb: Option<String>,
     eol: Option<String>,
     wpvulnerability: Option<String>,
+    redhat: Option<String>,
     allow_local: Option<bool>,
 }
 
@@ -254,6 +255,7 @@ pub struct SourceEndpoints {
     pub exploitdb: Url,
     pub eol: Url,
     pub wpvulnerability: Url,
+    pub redhat: Url,
     pub allow_local: bool,
 }
 
@@ -269,6 +271,7 @@ pub const DEFAULT_EXPLOITDB: &str =
     "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv";
 pub const DEFAULT_EOL: &str = "https://endoflife.date/api/v1/products/";
 pub const DEFAULT_WPVULNERABILITY: &str = "https://www.wpvulnerability.net/";
+pub const DEFAULT_REDHAT: &str = "https://access.redhat.com/hydra/rest/securitydata/cve.json";
 
 impl SourceEndpoints {
     pub fn all(&self) -> Vec<Url> {
@@ -283,6 +286,7 @@ impl SourceEndpoints {
             self.exploitdb.clone(),
             self.eol.clone(),
             self.wpvulnerability.clone(),
+            self.redhat.clone(),
         ]
     }
 
@@ -310,6 +314,7 @@ impl SourceEndpoints {
                 &file.wpvulnerability,
                 DEFAULT_WPVULNERABILITY,
             )?,
+            redhat: resolve("sources.redhat", &file.redhat, DEFAULT_REDHAT)?,
             allow_local,
         })
     }
@@ -828,7 +833,7 @@ mod tests {
     #[test]
     fn default_source_urls_are_valid() {
         let sources = SourceEndpoints::from_file(&FileSources::default()).unwrap();
-        assert_eq!(sources.all().len(), 10);
+        assert_eq!(sources.all().len(), 11);
     }
 
     #[test]

@@ -28,9 +28,10 @@ epss = "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz"
 exploitdb = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv"
 eol = "https://endoflife.date/api/v1/products/"
 wpvulnerability = "https://www.wpvulnerability.net/"
+redhat = "https://access.redhat.com/hydra/rest/securitydata/cve.json"
 ```
 
-`osv` serves the front-end library advisories and the Debian and Ubuntu package records.
+`osv` serves the front-end library advisories, the Debian and Ubuntu package records and the Red Hat advisories. `redhat` serves Red Hat's statement on each CVE.
 
 The KEV default is CISA's official GitHub mirror of the catalog, which CISA keeps in sync with cisa.gov; some networks receive HTTP 403 from cisa.gov itself.
 

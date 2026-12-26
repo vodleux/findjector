@@ -9,6 +9,8 @@ pub mod kev;
 pub mod matcher;
 pub mod nvd;
 pub mod osv;
+pub mod redhat;
+pub mod rpm;
 pub mod store;
 pub mod update;
 pub mod version;

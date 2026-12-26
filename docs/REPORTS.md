@@ -63,7 +63,7 @@ Each service has its `endpoint` (such as `ssh://example.com:22`), `host`, `port`
 
 Each finding contains the CVE identifier (or the OSV advisory identifier, or a `WPV-` identifier derived from the WPVulnerability record, when there is no CVE), a statement, the summary, CVSS, CISA KEV data, EPSS, Exploit-DB references, the exact NVD configuration and range, the OSV advisory or the WPVulnerability range that matched, and caveats. CVSS for OSV advisories is computed from their CVSS 3.x vector.
 
-When a banner names Debian or Ubuntu and the version belongs to one of their releases, the technology has a `package` object: `distribution`, `name`, the possible `releases`, the exact `installed` version if the banner shows it, and `ruled_out`, the CVEs the distribution's records exclude with the reason. Each remaining finding then has `package_fix`:
+When a banner names Debian, Ubuntu, Red Hat Enterprise Linux, CentOS, Rocky Linux or AlmaLinux and the version belongs to one of their releases, the technology has a `package` object: `distribution`, `name`, the possible `releases`, the exact `installed` version if the banner shows it, and `ruled_out`, the CVEs the distribution's records exclude with the reason. Each remaining finding then has `package_fix`:
 
 | `status` | Meaning |
 | --- | --- |
@@ -71,7 +71,7 @@ When a banner names Debian or Ubuntu and the version belongs to one of their rel
 | `undetermined` | A package update may already have fixed it |
 | `not_listed` | The distribution tracks the package but does not list this CVE for it |
 
-`package_fix.releases` gives the details per release: `state` (`unfixed`, `perhaps_fixed`, `fixed`, `not_affected`, `no_record`), `fixed_in`, and `paid` when the fix needs Ubuntu Pro. `summary.ruled_out_cves` counts the excluded CVEs. In SARIF, `not_listed` findings have the level `note`.
+`package_fix.releases` gives the details per release: `state` (`unfixed`, `perhaps_fixed`, `fixed`, `not_affected`, `no_record`), `fixed_in`, and `paid` when the fix needs Ubuntu Pro or a Red Hat extended support subscription. On the Red Hat family `release` is the major version, with the module stream when there is one (`8 php:7.4`), and `fixed_in` is the number of Red Hat's package; a rebuild has the same version and release, but another build number in module packages. A `perhaps_fixed` entry whose `fixed_in` has no release number means that Red Hat calls the newest version it ships not affected, while an older one was detected. `summary.ruled_out_cves` counts the excluded CVEs. In SARIF, `not_listed` findings have the level `note`.
 
 A site can load several versions of one JavaScript library; each version is then a separate entry in `technologies`.
 
