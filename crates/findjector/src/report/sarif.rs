@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::intel::nvd::is_valid_cve_id;
+use crate::intel::wpvuln::ID_PREFIX;
 use crate::messages;
 use crate::sanitize::SafeText;
 
@@ -27,6 +28,7 @@ fn help_uri(id: &str) -> Option<String> {
         return Some(format!("https://nvd.nist.gov/vuln/detail/{id}"));
     }
     let safe = !id.is_empty()
+        && !id.starts_with(ID_PREFIX)
         && id
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':'));
@@ -240,5 +242,6 @@ mod tests {
             .unwrap();
         assert!(result["properties"]["cvss"].is_null());
         assert_eq!(help_uri("GHSA x/../y"), None);
+        assert_eq!(help_uri("WPV-0123456789ab"), None);
     }
 }

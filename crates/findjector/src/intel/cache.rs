@@ -160,8 +160,17 @@ impl CacheStore {
     }
 }
 
-pub const SOURCES: [&str; 6] = ["nvd", "osv", "kev", "epss", "exploitdb", "eol"];
-const PER_FILE_SOURCES: [&str; 3] = ["nvd", "eol", "osv"];
+pub const SOURCES: [&str; 7] = [
+    "nvd",
+    "osv",
+    "kev",
+    "epss",
+    "exploitdb",
+    "eol",
+    WPVULNERABILITY,
+];
+pub const WPVULNERABILITY: &str = "wpvulnerability";
+const PER_FILE_SOURCES: [&str; 4] = ["nvd", "eol", "osv", WPVULNERABILITY];
 
 fn is_recent(now: u64, fetched_at: u64) -> bool {
     now.saturating_sub(fetched_at) < REFRESH_AFTER_SECONDS
@@ -208,6 +217,14 @@ pub fn osv_file_name(ecosystem: &str, package: &str) -> String {
     )
 }
 
+pub fn wordpress_file_name(kind: &str, slug: &str) -> String {
+    format!(
+        "{}__{}.json",
+        encode_component(kind),
+        encode_component(slug)
+    )
+}
+
 pub fn eol_file_name(slug: &str) -> String {
     format!("{}.json", encode_component(slug))
 }
@@ -215,7 +232,7 @@ pub fn eol_file_name(slug: &str) -> String {
 pub fn stale_threshold(source: &str) -> u64 {
     match source {
         "nvd" => 14,
-        "kev" | "epss" | "osv" => 7,
+        "kev" | "epss" | "osv" | WPVULNERABILITY => 7,
         _ => 30,
     }
 }
@@ -255,7 +272,7 @@ mod tests {
         store.record_source("osv", 1).unwrap();
         let rows = store.status_rows(&BTreeMap::new());
         let names: Vec<&str> = rows.iter().map(|row| row.source.as_str()).collect();
-        assert_eq!(names, vec!["nvd", "osv", "kev", "epss", "exploitdb", "eol"]);
+        assert_eq!(names, SOURCES.to_vec());
         let osv = rows
             .iter()
             .find(|row| row.source.as_str() == "osv")

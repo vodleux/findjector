@@ -280,6 +280,7 @@ pub mod fixtures {
                 behind_latest: true,
             }),
             vulnerability_note: SafeText::from_trusted("note"),
+            cves_checked: true,
             findings: vec![finding],
         };
         let host = HostReport {
@@ -458,6 +459,7 @@ mod tests {
     fn software_that_was_not_matched_is_not_shown_as_free_of_cves() {
         let mut report = fixtures::report();
         report.hosts[0].technologies[0].findings.clear();
+        report.hosts[0].technologies[0].cves_checked = false;
         let row = |report: &ScanReport| {
             view::render(report, 160, false)
                 .into_iter()
@@ -465,8 +467,7 @@ mod tests {
                 .unwrap()
         };
         assert!(row(&report).contains("not checked"));
-        report.hosts[0].technologies[0].vulnerability_note =
-            SafeText::from_trusted(messages::NO_MATCHING_CVE_NOTE);
+        report.hosts[0].technologies[0].cves_checked = true;
         let checked = row(&report);
         assert!(!checked.contains("not checked"));
         assert!(checked.contains(" 0 "));
@@ -475,7 +476,7 @@ mod tests {
     #[test]
     fn refresh_progress_names_each_source() {
         assert_eq!(
-            messages::refreshing_intel(&["kev", "epss"], 0, 2, 0),
+            messages::refreshing_intel(&["kev", "epss"], &[(0, "nvd"), (2, "osv")]),
             "refreshing missing or outdated data: kev, epss, osv (2)"
         );
     }

@@ -519,14 +519,54 @@ pub fn intel_source_unreadable(source: &str, detail: &str) -> String {
 pub const WORDPRESS_PLUGIN_LABEL: &str = "WordPress plugin";
 pub const WORDPRESS_THEME_LABEL: &str = "WordPress theme";
 pub const WORDPRESS_PATH_EVIDENCE: &str = "referenced under /wp-content/";
-pub const WORDPRESS_EXTENSION_NOTE: &str = "WordPress extensions are not mapped to CVEs offline; check the vendor changelog or a WordPress vulnerability database";
+pub const SOURCE_UNEXPECTED_RESPONSE: &str = "the source returned an unexpected response";
+pub const WORDPRESS_NOT_CACHED_NOTE: &str =
+    "WPVulnerability data for this extension is not cached; scan online to download it";
+pub const WORDPRESS_UNKNOWN_SLUG_NOTE: &str = "WPVulnerability has no entry for this slug, which is common for premium and custom extensions; no CVE mapping performed";
+pub const WORDPRESS_NO_MATCH_NOTE: &str =
+    "no WPVulnerability record matches this exact version in the local cache";
+pub const WORDPRESS_FOUND_NOTE: &str = "version falls inside WPVulnerability affected ranges; potentially affected, verify before acting";
+pub const WORDPRESS_STATEMENT: &str = "WPVulnerability lists the detected version as affected";
+pub const CAVEAT_UNFIXED: &str = "no fixed version is known";
+pub const CAVEAT_POSSIBLE_DUPLICATE: &str =
+    "no CVE assigned; may describe the same issue as a CVE fixed in the same version";
+
+pub fn wordpress_closed_note(date: Option<&str>, reason: Option<&str>) -> String {
+    let when = date.map(|date| format!(" on {date}")).unwrap_or_default();
+    let why = reason
+        .filter(|reason| *reason != "unknown")
+        .map(|reason| format!(" ({reason})"))
+        .unwrap_or_default();
+    format!("removed from the WordPress.org directory{when}{why}")
+}
+
+pub fn wordpress_unusable_records(count: usize) -> String {
+    format!("records without a usable version range, not matched: {count}")
+}
+
+pub fn wordpress_match_evidence(slug: &str, version: &str, range: &str, link: &str) -> String {
+    let source = if link.is_empty() {
+        String::new()
+    } else {
+        format!("; {link}")
+    };
+    format!("WPVulnerability: {slug} {version} is in range {range}{source}")
+}
+
+pub fn wordpress_fetched_on_demand(kind: &str, slug: &str) -> String {
+    format!("fetched WPVulnerability records for {kind} {slug}")
+}
 
 pub fn wordpress_extension_version_reason(file: &str) -> String {
     format!("version read from the public {file} file; it may lag behind the installed code")
 }
 
-pub fn wordpress_metadata_evidence(file: &str, version: &str) -> String {
-    format!("{file}: {version}")
+pub fn wordpress_metadata_evidence(file: &str, version: &str, from_changelog: bool) -> String {
+    if from_changelog {
+        format!("newest changelog entry in {file} is {version}")
+    } else {
+        format!("{file} reports version {version}")
+    }
 }
 
 pub fn rule_file_invalid(file: &str, detail: &str) -> String {
@@ -663,9 +703,9 @@ pub fn stage_label(key: &str) -> &'static str {
     }
 }
 
-pub fn refreshing_intel(feeds: &[&str], nvd: usize, osv: usize, eol: usize) -> String {
-    let counted = [(nvd, "nvd"), (osv, "osv"), (eol, "eol")]
-        .into_iter()
+pub fn refreshing_intel(feeds: &[&str], counts: &[(usize, &str)]) -> String {
+    let counted = counts
+        .iter()
         .filter(|(count, _)| *count > 0)
         .map(|(count, source)| format!("{source} ({count})"));
     let parts: Vec<String> = feeds

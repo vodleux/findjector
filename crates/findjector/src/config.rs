@@ -113,6 +113,7 @@ struct FileSources {
     epss: Option<String>,
     exploitdb: Option<String>,
     eol: Option<String>,
+    wpvulnerability: Option<String>,
     allow_local: Option<bool>,
 }
 
@@ -248,6 +249,7 @@ pub struct SourceEndpoints {
     pub epss: Url,
     pub exploitdb: Url,
     pub eol: Url,
+    pub wpvulnerability: Url,
     pub allow_local: bool,
 }
 
@@ -262,6 +264,7 @@ pub const DEFAULT_EPSS: &str = "https://epss.empiricalsecurity.com/epss_scores-c
 pub const DEFAULT_EXPLOITDB: &str =
     "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv";
 pub const DEFAULT_EOL: &str = "https://endoflife.date/api/v1/products/";
+pub const DEFAULT_WPVULNERABILITY: &str = "https://www.wpvulnerability.net/";
 
 impl SourceEndpoints {
     pub fn all(&self) -> Vec<Url> {
@@ -275,6 +278,7 @@ impl SourceEndpoints {
             self.epss.clone(),
             self.exploitdb.clone(),
             self.eol.clone(),
+            self.wpvulnerability.clone(),
         ]
     }
 
@@ -297,6 +301,11 @@ impl SourceEndpoints {
             epss: resolve("sources.epss", &file.epss, DEFAULT_EPSS)?,
             exploitdb: resolve("sources.exploitdb", &file.exploitdb, DEFAULT_EXPLOITDB)?,
             eol: resolve("sources.eol", &file.eol, DEFAULT_EOL)?,
+            wpvulnerability: resolve(
+                "sources.wpvulnerability",
+                &file.wpvulnerability,
+                DEFAULT_WPVULNERABILITY,
+            )?,
             allow_local,
         })
     }
@@ -722,7 +731,7 @@ mod tests {
     #[test]
     fn default_source_urls_are_valid() {
         let sources = SourceEndpoints::from_file(&FileSources::default()).unwrap();
-        assert_eq!(sources.all().len(), 9);
+        assert_eq!(sources.all().len(), 10);
     }
 
     #[test]

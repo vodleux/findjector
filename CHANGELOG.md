@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0 (2026-12-25)
+
+### Added
+- WordPress plugins and themes are matched against vulnerability records. Scans download the records for each detected extension from [WPVulnerability](https://www.wpvulnerability.com/), a free public database that needs no API key, and add CISA KEV, EPSS and Exploit-DB data as for other software. Issues without a CVE are listed once with a `WPV-` identifier, extensions removed from the WordPress.org directory are marked, and extensions the database does not know stay "not checked".
+- `sources.wpvulnerability` in the configuration file sets a mirror for this data.
+- `cves_checked` in the JSON report tells whether a technology was matched against CVE data.
+
+### Changed
+- WordPress extensions are named by their slug, for example `WordPress plugin contact-form-7`. Comparing with an older report lists them once as removed and added.
+
+### Fixed
+- Plugin versions no longer rely on the `Stable tag` line alone, which many plugins leave outdated: the newest changelog entry in the readme corrects it. `README.txt` is tried when `readme.txt` does not exist, and versions with one or more than four components are recognised.
+
 ## 0.1.1 (2026-12-23)
 
 ### Fixed

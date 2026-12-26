@@ -39,7 +39,9 @@ The `sources` of a content record list every discovery method that reached the U
 
 Each technology contains its version, `confidence` and the reason for it, every signal that supported it (kind, URL, evidence), the CPE, lifecycle data (`end_of_life`, latest release in the cycle, whether the detected version is behind it) and `findings`.
 
-Each finding contains the CVE identifier (or the OSV advisory identifier when the advisory has no CVE), a statement, the summary, CVSS, CISA KEV data, EPSS, Exploit-DB references, the exact NVD configuration and range or the OSV advisory that matched, and caveats. CVSS for OSV advisories is computed from their CVSS 3.x vector.
+`cves_checked` is `false` when a technology was not matched against CVE data, for example because its version is unknown; tables show such software as "not checked".
+
+Each finding contains the CVE identifier (or the OSV advisory identifier, or a `WPV-` identifier derived from the WPVulnerability record, when there is no CVE), a statement, the summary, CVSS, CISA KEV data, EPSS, Exploit-DB references, the exact NVD configuration and range, the OSV advisory or the WPVulnerability range that matched, and caveats. CVSS for OSV advisories is computed from their CVSS 3.x vector.
 
 ## Diff
 

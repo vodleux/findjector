@@ -41,10 +41,10 @@ Each host job owns its fingerprint collector, so hosts run in parallel without s
 | `discovery::robots`, `sitemap`, `javascript` | Bounded parsers that feed the content engine |
 | `fingerprint` | Rule engine, version reconciliation, confidence, version probes |
 | `fingerprint::rules` | Rule file schema, validation and compilation (built-in and external) |
-| `fingerprint::wordpress` | Plugin and theme enumeration |
+| `fingerprint::wordpress` | Plugin and theme enumeration, versions from readme and stylesheet metadata |
 | `exposure` | Content-verified exposure checks |
 | `takeover` | Dangling CNAME and unclaimed-resource detection |
-| `intel` | Cache, update, version comparison, CPE parsing, NVD matching, OSV advisories and CVSS 3.x scoring, KEV, EPSS, Exploit-DB, end-of-life |
+| `intel` | Cache, update, version comparison, CPE parsing, NVD matching, OSV advisories and CVSS 3.x scoring, WPVulnerability records, KEV, EPSS, Exploit-DB, end-of-life |
 | `report` | Model (schema 3), JSON, Markdown, HTML, SARIF, CSV, diff, terminal tables |
 | `output`, `terminal` | Live status line and stage log on standard error, width-aware Unicode tables, colour handling |
 | `state` | Checkpoints for `--resume` |
@@ -80,12 +80,17 @@ Versions from all signals are reconciled. A shorter version that is a prefix of 
 | Exploit-DB | `exploitdb/files_exploits.csv` | 30 days |
 | endoflife.date (tracked per file) | `eol/<slug>.json` | 30 days |
 | OSV (per `ecosystem:package`, tracked per file) | `osv/<ecosystem>__<package>.json` | 7 days |
+| WPVulnerability (per plugin or theme, tracked per file) | `wpvulnerability/<kind>__<slug>.json` | 7 days |
 
 `findjector update` and online scans download data again when it is older than 20 hours. A scan limits this to the feeds and to the products it detected with a usable version. When NVD does not answer, the cached records are kept, the remaining cached products are not retried and the report carries a warning. The last column is the age at which a report warns that findings may be incomplete, which happens with `--offline` or when a source stays unreachable.
 
 NVD is queried with `virtualMatchString=cpe:2.3:a:<vendor>:<product>`. Matching walks every configuration. A record matches only if a vulnerable CPE entry for the same vendor and product either lists the exact version (and any range given with it) or has at least one range bound that contains it; entries with no bounds are skipped. Each configuration is then evaluated with its node and configuration operators as three-valued logic: entries for the detected product are true or false, entries for other products are unknown and become conditions, and negated nodes turn their conditions into "not" conditions. A configuration that evaluates to false is dropped, and an unconditional configuration is preferred over a conditional one.
 
 OSV is queried with `POST /v1/query` for the whole package (all pages), on the intel client only; the client used for targets refuses to send anything but `GET`. An advisory matches when the package's affected entry for the same ecosystem lists the exact version or a `SEMVER`/`ECOSYSTEM` range contains it (`introduced`, `fixed` and `last_affected` events, several branches per range). A range with an event that cannot be parsed is ignored rather than guessed. Advisories already reported through NVD under the same CVE are not repeated, and CVSS 3.x vectors are scored with the specification's formula.
+
+WPVulnerability is queried with `GET /plugin/<slug>/` or `GET /theme/<slug>/`, only during online scans and only for extensions found with a version, so `findjector update` never contacts it. The slug of every such extension is sent to that service; use `--offline` or a mirror when the name of a private plugin must not leave your network. A response is stored only when it names the requested slug. The service answers unknown slugs with an empty record; Findjector treats those as not checked. A record matches when the version satisfies all of its bounds, and records without a usable bound are counted in the assessment instead of matched. Records without a CVE that share the same range are merged into one finding.
+
+A plugin version comes from the `Stable tag` in its readme, or from the newest changelog entry when that is newer or the tag is missing. A theme version comes from the header of `style.css`.
 
 ## Design choices
 

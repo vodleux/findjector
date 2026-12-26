@@ -44,7 +44,7 @@ jobs:
       contents: read
       security-events: write
     env:
-      VERSION: v0.1.1
+      VERSION: v0.2.0
       FINDJECTOR_NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
     steps:
       - name: Install Findjector

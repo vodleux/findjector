@@ -8,7 +8,7 @@ Findjector talks to systems that may be hostile. This document lists what it def
 | --- | --- | --- |
 | Target responses (headers, bodies, redirects, DNS) | Hostile | Size caps, scope checks, sanitisation, linear-time parsing |
 | Passive sources (crt.sh, CertSpotter, Wayback Machine) | Untrusted data | Names and archived URLs filtered to the target scope; names validated as hostnames |
-| Intel feeds (NVD, OSV, KEV, EPSS, Exploit-DB, endoflife.date) | Untrusted data from fixed HTTPS endpoints | TLS always verified, size caps, schema validation, CVE identifier validation |
+| Intel feeds (NVD, OSV, KEV, EPSS, Exploit-DB, endoflife.date, WPVulnerability) | Untrusted data from fixed HTTPS endpoints | TLS always verified, size caps, schema validation, CVE identifier validation |
 | Reports and checkpoints read back (`diff`, `--resume`) | Untrusted files | Size caps, schema version check, every text field re-sanitised, links rebuilt from validated identifiers |
 | External rule files (`--rules`) | Operator supplied | Strict schema, compiled-size limits, same-origin probe paths only |
 | Config file and environment | Operator supplied | Unknown keys rejected, values bounded, API key never logged |

@@ -18,6 +18,7 @@ use crate::exposure;
 use crate::fingerprint::rules::{self, RuleSet};
 use crate::fingerprint::{self, Collector, wordpress};
 use crate::intel::IntelStore;
+use crate::intel::cache;
 use crate::intel::update::{self, RefreshPlan, Source, refresh_for_scan};
 use crate::messages;
 use crate::net::dns::DnsResolver;
@@ -275,7 +276,17 @@ fn outdated_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> 
     let mut cpes = BTreeSet::new();
     let mut osv = BTreeSet::new();
     let mut slugs = BTreeSet::new();
+    let mut extensions = BTreeSet::new();
     for technology in hosts.iter().flat_map(|host| host.technologies.iter()) {
+        if let Some((kind, slug)) = wordpress::parse_product(&technology.product) {
+            if technology.version.is_some() {
+                matchable = true;
+                if !store.has_fresh_wordpress(kind, slug) {
+                    extensions.insert((kind, slug.to_owned()));
+                }
+            }
+            continue;
+        }
         let Some(product) = rules
             .find(&technology.product)
             .and_then(|index| rules.product(index))
@@ -313,6 +324,7 @@ fn outdated_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> 
         nvd_products: cpes.into_iter().collect(),
         osv_packages: osv.into_iter().collect(),
         eol_slugs: slugs.into_iter().collect(),
+        wordpress: extensions.into_iter().collect(),
     }
 }
 
@@ -321,21 +333,26 @@ fn enrich(hosts: &mut [HostReport], rules: &RuleSet, store: &IntelStore) {
         .iter_mut()
         .flat_map(|host| host.technologies.iter_mut())
     {
-        let Some(product) = rules
+        let version = technology.version.as_ref().map(SafeText::as_str);
+        let assessment = if let Some((kind, slug)) = wordpress::parse_product(&technology.product) {
+            store.assess_wordpress(kind, slug, version)
+        } else if let Some(product) = rules
             .find(&technology.product)
             .and_then(|index| rules.product(index))
-        else {
+        {
+            store.assess(
+                product,
+                version,
+                technology.confidence,
+                technology.distribution_hint.is_some(),
+            )
+        } else {
             continue;
         };
-        let assessment = store.assess(
-            product,
-            technology.version.as_ref().map(SafeText::as_str),
-            technology.confidence,
-            technology.distribution_hint.is_some(),
-        );
         technology.cpe = assessment.cpe;
         technology.lifecycle = assessment.lifecycle;
         technology.vulnerability_note = assessment.vulnerability_note;
+        technology.cves_checked = assessment.cves_checked;
         technology.findings = assessment.findings;
     }
 }
@@ -664,9 +681,12 @@ async fn apply_intel(
                 "intel",
                 &messages::refreshing_intel(
                     &feeds,
-                    refresh.nvd_products.len(),
-                    refresh.osv_packages.len(),
-                    refresh.eol_slugs.len(),
+                    &[
+                        (refresh.nvd_products.len(), "nvd"),
+                        (refresh.osv_packages.len(), "osv"),
+                        (refresh.eol_slugs.len(), "eol"),
+                        (refresh.wordpress.len(), cache::WPVULNERABILITY),
+                    ],
                 ),
             );
             notes.extend(refresh_for_scan(settings, &refresh, cancel).await);

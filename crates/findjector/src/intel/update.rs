@@ -7,6 +7,7 @@ use url::Url;
 use crate::cancel::Cancel;
 use crate::config::{Secret, Settings};
 use crate::fingerprint::rules::RuleSet;
+use crate::fingerprint::wordpress::ExtensionKind;
 use crate::intel::cache::{self, CacheStore};
 use crate::intel::cpe;
 use crate::intel::eol::EolResponse;
@@ -15,6 +16,7 @@ use crate::intel::exploitdb;
 use crate::intel::kev::KevCatalog;
 use crate::intel::nvd::{NvdResponse, is_valid_cve_id};
 use crate::intel::osv::{self, OsvResponse};
+use crate::intel::wpvuln::WpResponse;
 use crate::messages;
 use crate::net::dns::DnsResolver;
 use crate::net::{ClientProfile, HttpClient, NetError};
@@ -28,6 +30,7 @@ const NVD_PAUSE_WITH_KEY: Duration = Duration::from_millis(700);
 const NVD_BACKOFF: Duration = Duration::from_secs(35);
 const NVD_RETRIES: usize = 2;
 const OSV_MAX_PAGES: usize = 10;
+const MAX_WORDPRESS_FAILURES: usize = 3;
 const OSV_PAUSE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -402,6 +405,37 @@ pub async fn update_osv_package(
     Ok(count)
 }
 
+pub async fn update_wordpress_extension(
+    client: &HttpClient,
+    settings: &Settings,
+    store: &CacheStore,
+    kind: ExtensionKind,
+    slug: &str,
+) -> Result<usize, NetError> {
+    let mut url = settings.sources.wpvulnerability.clone();
+    url.path_segments_mut()
+        .map_err(|()| NetError::Protocol(messages::SOURCE_URL_MUST_BE_HTTPS.to_owned()))?
+        .pop_if_empty()
+        .extend([kind.name(), slug, ""]);
+    let bytes = fetch(client, &url).await?;
+    let parsed: WpResponse = serde_json::from_slice(&bytes).map_err(|error| parse_error(&error))?;
+    let extension = parsed
+        .data
+        .as_ref()
+        .filter(|data| parsed.error.as_deref() == Some("0") && data.slug() == Some(slug))
+        .ok_or_else(|| NetError::Protocol(messages::SOURCE_UNEXPECTED_RESPONSE.to_owned()))?;
+    let count = extension.vulnerability.as_ref().map_or(0, Vec::len);
+    let stored = serde_json::to_vec(&parsed).map_err(|error| parse_error(&error))?;
+    store
+        .write_file(
+            cache::WPVULNERABILITY,
+            &cache::wordpress_file_name(kind.name(), slug),
+            &stored,
+        )
+        .map_err(|error| io_error(&error))?;
+    Ok(count)
+}
+
 pub async fn run_update(
     settings: &Settings,
     options: &UpdateOptions,
@@ -545,6 +579,7 @@ pub struct RefreshPlan {
     pub nvd_products: Vec<(String, String)>,
     pub osv_packages: Vec<(String, String)>,
     pub eol_slugs: Vec<String>,
+    pub wordpress: Vec<(ExtensionKind, String)>,
 }
 
 impl RefreshPlan {
@@ -553,6 +588,7 @@ impl RefreshPlan {
             && self.nvd_products.is_empty()
             && self.osv_packages.is_empty()
             && self.eol_slugs.is_empty()
+            && self.wordpress.is_empty()
     }
 }
 
@@ -621,6 +657,36 @@ async fn refresh_nvd(
     notes
 }
 
+async fn refresh_wordpress(
+    client: &HttpClient,
+    settings: &Settings,
+    store: &CacheStore,
+    extensions: &[(ExtensionKind, String)],
+    cancel: &Cancel,
+) -> Vec<Note> {
+    let mut notes = Vec::new();
+    let mut failures = 0_usize;
+    for (kind, slug) in extensions {
+        if cancel.is_cancelled() || failures >= MAX_WORDPRESS_FAILURES {
+            break;
+        }
+        match update_wordpress_extension(client, settings, store, *kind, slug).await {
+            Ok(_) => notes.push(Note::info(
+                "intel",
+                &messages::wordpress_fetched_on_demand(kind.name(), slug),
+            )),
+            Err(error) => {
+                notes.push(refresh_failed(
+                    &format!("{}/{}:{slug}", cache::WPVULNERABILITY, kind.name()),
+                    &error,
+                ));
+                failures = failures.saturating_add(1);
+            }
+        }
+    }
+    notes
+}
+
 pub async fn refresh_for_scan(
     settings: &Settings,
     plan: &RefreshPlan,
@@ -663,7 +729,9 @@ pub async fn refresh_for_scan(
             },
         );
     }
+    notes.extend(refresh_wordpress(&client, settings, &store, &plan.wordpress, cancel).await);
     for (name, requested) in [
+        (cache::WPVULNERABILITY, !plan.wordpress.is_empty()),
         ("eol", !plan.eol_slugs.is_empty()),
         ("nvd", !plan.nvd_products.is_empty()),
         ("osv", !plan.osv_packages.is_empty()),
@@ -786,6 +854,44 @@ mod tests {
         assert!(!store.needs_refresh("kev"));
         assert!(!store.needs_refresh("nvd"));
         assert!(store.is_fresh("nvd", &cache::nvd_file_name("php", "php")));
+        let _ = std::fs::remove_dir_all(settings.cache_dir);
+    }
+
+    #[tokio::test]
+    async fn wordpress_records_are_cached_only_for_the_requested_slug() {
+        let good = br#"{"error":0,"data":{"name":"Demo","plugin":"demo","vulnerability":null}}"#;
+        let other = br#"{"error":0,"data":{"name":"Demo","plugin":"other","vulnerability":null}}"#;
+        let (base, seen) = serve(vec![
+            ("/plugin/demo/", 200, good.to_vec()),
+            ("/plugin/", 200, other.to_vec()),
+        ])
+        .await;
+        let mut settings = local_settings(&base);
+        settings.sources.wpvulnerability = base.clone();
+        let slugs = ["a", "b", "demo", "c", "d"];
+        let plan = RefreshPlan {
+            wordpress: slugs
+                .iter()
+                .map(|slug| (ExtensionKind::Plugin, (*slug).to_owned()))
+                .collect(),
+            ..RefreshPlan::default()
+        };
+        let notes = refresh_for_scan(&settings, &plan, &Cancel::new()).await;
+        let warnings = notes
+            .iter()
+            .filter(|note| note.level == NoteLevel::Warning)
+            .count();
+        assert_eq!(warnings, MAX_WORDPRESS_FAILURES);
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        let store = CacheStore::open(settings.cache_dir.clone()).unwrap();
+        let cached = |slug: &str| {
+            store.has_file(
+                cache::WPVULNERABILITY,
+                &cache::wordpress_file_name("plugin", slug),
+            )
+        };
+        assert!(cached("demo"));
+        assert!(!cached("a"));
         let _ = std::fs::remove_dir_all(settings.cache_dir);
     }
 

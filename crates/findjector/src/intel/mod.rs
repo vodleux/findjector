@@ -10,6 +10,7 @@ pub mod osv;
 pub mod store;
 pub mod update;
 pub mod version;
+pub mod wpvuln;
 
 pub use store::{Assessment, IntelStore};
 pub use update::{Source, UpdateOptions, run_update};

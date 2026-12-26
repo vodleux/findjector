@@ -286,14 +286,9 @@ pub struct Technology {
     pub cpe: Option<String>,
     pub lifecycle: Option<Lifecycle>,
     pub vulnerability_note: SafeText,
+    #[serde(default)]
+    pub cves_checked: bool,
     pub findings: Vec<CveFinding>,
-}
-
-impl Technology {
-    pub fn was_checked_for_cves(&self) -> bool {
-        !self.findings.is_empty()
-            || self.vulnerability_note.as_str() == crate::messages::NO_MATCHING_CVE_NOTE
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

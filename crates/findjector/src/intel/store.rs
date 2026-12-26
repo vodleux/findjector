@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::fingerprint::rules::Product;
+use crate::fingerprint::wordpress::ExtensionKind;
 use crate::intel::cache::{self, CacheStore};
 use crate::intel::eol::{self, EolResponse, EolResult};
 use crate::intel::epss::{self, EpssValue};
@@ -11,7 +12,8 @@ use crate::intel::kev::{self, KevCatalog, KevEntry};
 use crate::intel::matcher;
 use crate::intel::nvd::{self, NvdResponse, NvdVulnerability};
 use crate::intel::osv::{self, OsvResponse, OsvVulnerability};
-use crate::intel::version::Version;
+use crate::intel::version::{Version, VersionScheme};
+use crate::intel::wpvuln::{self, WpExtension, WpResponse, WpVulnerability};
 use crate::messages;
 use crate::report::model::{
     Confidence, CveFinding, CvssScore, EpssScore, ExploitReference, IntelSourceStatus,
@@ -27,12 +29,20 @@ pub struct Assessment {
     pub cpe: Option<String>,
     pub lifecycle: Option<Lifecycle>,
     pub vulnerability_note: SafeText,
+    pub cves_checked: bool,
     pub findings: Vec<CveFinding>,
 }
 
 type NvdCache = BTreeMap<String, Option<Arc<Vec<NvdVulnerability>>>>;
 type OsvCache = BTreeMap<String, Option<Arc<Vec<OsvVulnerability>>>>;
+type WordPressCache = BTreeMap<String, Option<Arc<WpExtension>>>;
 type EolCache = BTreeMap<String, Option<Arc<EolResult>>>;
+
+struct CveContext {
+    known_exploited: Option<KnownExploited>,
+    epss: Option<EpssScore>,
+    exploit_references: Vec<ExploitReference>,
+}
 
 pub struct IntelStore {
     cache: Option<CacheStore>,
@@ -42,6 +52,7 @@ pub struct IntelStore {
     nvd: Mutex<NvdCache>,
     osv: Mutex<OsvCache>,
     eol: Mutex<EolCache>,
+    wordpress: Mutex<WordPressCache>,
     notes: Mutex<Vec<String>>,
 }
 
@@ -67,6 +78,7 @@ impl IntelStore {
             nvd: Mutex::new(BTreeMap::new()),
             osv: Mutex::new(BTreeMap::new()),
             eol: Mutex::new(BTreeMap::new()),
+            wordpress: Mutex::new(BTreeMap::new()),
             notes: Mutex::new(notes),
         };
         store.load_tables();
@@ -82,6 +94,7 @@ impl IntelStore {
             nvd: Mutex::new(BTreeMap::new()),
             osv: Mutex::new(BTreeMap::new()),
             eol: Mutex::new(BTreeMap::new()),
+            wordpress: Mutex::new(BTreeMap::new()),
             notes: Mutex::new(Vec::new()),
         }
     }
@@ -146,6 +159,10 @@ impl IntelStore {
                     .map(|slug| cache::eol_file_name(slug))
                     .collect(),
             ),
+            (
+                cache::WPVULNERABILITY,
+                lock(&self.wordpress).keys().cloned().collect(),
+            ),
         ]);
         self.cache
             .as_ref()
@@ -200,6 +217,188 @@ impl IntelStore {
         loaded
     }
 
+    fn context(&self, id: &str) -> CveContext {
+        CveContext {
+            known_exploited: self.kev.get(id).map(|entry| KnownExploited {
+                date_added: SafeText::from_untrusted(&entry.date_added),
+                ransomware_use: kev::ransomware_known(entry),
+            }),
+            epss: self.epss.get(id).map(|value| EpssScore {
+                score: value.score,
+                percentile: value.percentile,
+            }),
+            exploit_references: self
+                .exploits
+                .get(id)
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| ExploitReference {
+                            edb_id: row.id,
+                            title: SafeText::from_untrusted_with_limit(
+                                &row.description,
+                                TITLE_CHARS,
+                            ),
+                            url: messages::exploit_db_url(row.id),
+                            verified: row.verified,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn has_fresh_wordpress(&self, kind: ExtensionKind, slug: &str) -> bool {
+        self.cache.as_ref().is_some_and(|cache| {
+            cache.is_fresh(
+                cache::WPVULNERABILITY,
+                &cache::wordpress_file_name(kind.name(), slug),
+            )
+        })
+    }
+
+    fn wordpress_entry(&self, kind: ExtensionKind, slug: &str) -> Option<Arc<WpExtension>> {
+        let file = cache::wordpress_file_name(kind.name(), slug);
+        if let Some(cached) = lock(&self.wordpress).get(&file) {
+            return cached.clone();
+        }
+        let loaded = self.cache.as_ref().and_then(|cache| {
+            if !cache.has_file(cache::WPVULNERABILITY, &file) {
+                return None;
+            }
+            match cache
+                .read_source(cache::WPVULNERABILITY, &file)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| {
+                    serde_json::from_slice::<WpResponse>(&bytes).map_err(|error| error.to_string())
+                }) {
+                Ok(parsed) => parsed.data.map(Arc::new),
+                Err(detail) => {
+                    self.note(messages::intel_source_unreadable(
+                        &format!("{}/{file}", cache::WPVULNERABILITY),
+                        &detail,
+                    ));
+                    None
+                }
+            }
+        });
+        lock(&self.wordpress).insert(file, loaded.clone());
+        loaded
+    }
+
+    fn wordpress_finding(
+        &self,
+        id: &str,
+        entry: &WpVulnerability,
+        slug: &str,
+        version: &str,
+    ) -> CveFinding {
+        let context = self.context(id);
+        let mut caveats = Vec::new();
+        if entry.cve().is_none() {
+            caveats.push(SafeText::from_trusted(messages::CAVEAT_POSSIBLE_DUPLICATE));
+        }
+        if entry.operator.is_unfixed() {
+            caveats.push(SafeText::from_trusted(messages::CAVEAT_UNFIXED));
+        }
+        CveFinding {
+            cve: SafeText::from_untrusted(id),
+            statement: messages::WORDPRESS_STATEMENT.to_owned(),
+            summary: SafeText::from_untrusted_with_limit(&entry.summary(), SUMMARY_CHARS),
+            published: entry.published().map(SafeText::from_untrusted),
+            cvss: entry.score().map(|value| CvssScore {
+                version: SafeText::from_untrusted(&value.version),
+                score: value.score,
+                severity: SafeText::from_trusted(osv::severity_for_score(value.score)),
+                vector: SafeText::from_untrusted(&value.vector),
+            }),
+            known_exploited: context.known_exploited,
+            epss: context.epss,
+            exploit_references: context.exploit_references,
+            match_evidence: SafeText::from_untrusted(&messages::wordpress_match_evidence(
+                slug,
+                version,
+                &entry.operator.describe(),
+                entry.advisory_link().unwrap_or_default(),
+            )),
+            caveats,
+        }
+    }
+
+    pub fn assess_wordpress(
+        &self,
+        kind: ExtensionKind,
+        slug: &str,
+        version: Option<&str>,
+    ) -> Assessment {
+        let entry = self.wordpress_entry(kind, slug);
+        let mut remarks = Vec::new();
+        if let Some(extension) = entry.as_ref().filter(|extension| extension.is_closed()) {
+            remarks.push(messages::wordpress_closed_note(
+                extension.closed_date.as_deref(),
+                extension.closed_reason.as_deref(),
+            ));
+        }
+        let finish = |note: &str, mut remarks: Vec<String>, checked, findings| {
+            remarks.insert(0, note.to_owned());
+            Assessment {
+                cpe: None,
+                lifecycle: None,
+                vulnerability_note: SafeText::from_untrusted(&remarks.join("; ")),
+                cves_checked: checked,
+                findings,
+            }
+        };
+        let Some(text) = version else {
+            return finish(messages::VERSION_UNKNOWN_NOTE, remarks, false, Vec::new());
+        };
+        let Some(parsed) = Version::parse(text, VersionScheme::Generic) else {
+            return finish(
+                messages::VERSION_UNPARSEABLE_NOTE,
+                remarks,
+                false,
+                Vec::new(),
+            );
+        };
+        let Some(extension) = entry else {
+            return finish(
+                messages::WORDPRESS_NOT_CACHED_NOTE,
+                remarks,
+                false,
+                Vec::new(),
+            );
+        };
+        if !extension.is_known() {
+            return finish(
+                messages::WORDPRESS_UNKNOWN_SLUG_NOTE,
+                remarks,
+                false,
+                Vec::new(),
+            );
+        }
+        let found = wpvuln::matches(&extension, &parsed);
+        let mut findings: Vec<CveFinding> = found
+            .with_cve
+            .iter()
+            .map(|(id, entry)| self.wordpress_finding(id, entry, slug, text))
+            .collect();
+        findings.extend(found.without_cve.iter().filter_map(|entry| {
+            entry
+                .local_id()
+                .map(|id| self.wordpress_finding(&id, entry, slug, text))
+        }));
+        if found.unusable > 0 {
+            remarks.push(messages::wordpress_unusable_records(found.unusable));
+        }
+        sort_findings(&mut findings);
+        findings.truncate(MAX_FINDINGS_PER_TECHNOLOGY);
+        let note = if findings.is_empty() {
+            messages::WORDPRESS_NO_MATCH_NOTE
+        } else {
+            messages::WORDPRESS_FOUND_NOTE
+        };
+        finish(note, remarks, true, findings)
+    }
+
     fn osv_finding(
         &self,
         vulnerability: &OsvVulnerability,
@@ -223,28 +422,7 @@ impl IntelStore {
                 vector: SafeText::from_untrusted(vector),
             })
         });
-        let known_exploited = self.kev.get(&id).map(|entry| KnownExploited {
-            date_added: SafeText::from_untrusted(&entry.date_added),
-            ransomware_use: kev::ransomware_known(entry),
-        });
-        let epss = self.epss.get(&id).map(|value| EpssScore {
-            score: value.score,
-            percentile: value.percentile,
-        });
-        let exploit_references = self
-            .exploits
-            .get(&id)
-            .map(|rows| {
-                rows.iter()
-                    .map(|row| ExploitReference {
-                        edb_id: row.id,
-                        title: SafeText::from_untrusted_with_limit(&row.description, TITLE_CHARS),
-                        url: messages::exploit_db_url(row.id),
-                        verified: row.verified,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let context = self.context(&id);
         let mut caveats = Vec::new();
         if osv::cve_alias(vulnerability).is_none() {
             caveats.push(SafeText::from_trusted(messages::CAVEAT_NO_CVE_ALIAS));
@@ -270,9 +448,9 @@ impl IntelStore {
                 .as_deref()
                 .map(SafeText::from_untrusted),
             cvss,
-            known_exploited,
-            epss,
-            exploit_references,
+            known_exploited: context.known_exploited,
+            epss: context.epss,
+            exploit_references: context.exploit_references,
             match_evidence: SafeText::from_untrusted(&messages::osv_match_evidence(
                 &vulnerability.id,
                 ecosystem,
@@ -384,28 +562,7 @@ impl IntelStore {
                 vector: SafeText::from_untrusted(data.vector_string.as_deref().unwrap_or_default()),
             })
         });
-        let known_exploited = self.kev.get(&id).map(|entry| KnownExploited {
-            date_added: SafeText::from_untrusted(&entry.date_added),
-            ransomware_use: kev::ransomware_known(entry),
-        });
-        let epss = self.epss.get(&id).map(|value| EpssScore {
-            score: value.score,
-            percentile: value.percentile,
-        });
-        let exploit_references = self
-            .exploits
-            .get(&id)
-            .map(|rows| {
-                rows.iter()
-                    .map(|row| ExploitReference {
-                        edb_id: row.id,
-                        title: SafeText::from_untrusted_with_limit(&row.description, TITLE_CHARS),
-                        url: messages::exploit_db_url(row.id),
-                        verified: row.verified,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let context = self.context(&id);
         let mut caveats = Vec::new();
         if distro {
             caveats.push(SafeText::from_trusted(messages::CAVEAT_BACKPORT));
@@ -429,9 +586,9 @@ impl IntelStore {
             summary: SafeText::from_untrusted_with_limit(&nvd::english_summary(cve), SUMMARY_CHARS),
             published: cve.published.as_deref().map(SafeText::from_untrusted),
             cvss,
-            known_exploited,
-            epss,
-            exploit_references,
+            known_exploited: context.known_exploited,
+            epss: context.epss,
+            exploit_references: context.exploit_references,
             match_evidence: SafeText::from_untrusted(&messages::match_evidence(
                 &detail.criteria,
                 &detail.range,
@@ -455,6 +612,7 @@ impl IntelStore {
             cpe: cpe.clone(),
             lifecycle: None,
             vulnerability_note: SafeText::from_trusted(note),
+            cves_checked: false,
             findings: Vec::new(),
         };
         let Some(text) = version else {
@@ -468,6 +626,7 @@ impl IntelStore {
             cpe: cpe.clone(),
             lifecycle: lifecycle.clone(),
             vulnerability_note: SafeText::from_trusted(note),
+            cves_checked: false,
             findings: Vec::new(),
         };
         if confidence == Confidence::Low || !product.is_exact_version(text) {
@@ -479,6 +638,7 @@ impl IntelStore {
                     cpe: None,
                     lifecycle,
                     vulnerability_note: SafeText::from_untrusted(note),
+                    cves_checked: false,
                     findings: Vec::new(),
                 },
                 None => partial(messages::NO_CPE_NOTE),
@@ -537,6 +697,7 @@ impl IntelStore {
             cpe,
             lifecycle,
             vulnerability_note: SafeText::from_trusted(note),
+            cves_checked: true,
             findings,
         }
     }
@@ -611,6 +772,59 @@ mod tests {
         let rules = rules::builtin().unwrap();
         let index = rules.find("php").unwrap();
         rules.product(index).unwrap().clone()
+    }
+
+    #[test]
+    fn wordpress_extensions_are_matched_or_marked_unchecked() {
+        let (_, root) = store_with_fixture();
+        let cache = CacheStore::open(root.clone()).unwrap();
+        let write = |slug: &str, body: &str| {
+            cache
+                .write_file(
+                    cache::WPVULNERABILITY,
+                    &cache::wordpress_file_name("plugin", slug),
+                    body.as_bytes(),
+                )
+                .unwrap();
+        };
+        write(
+            "demo",
+            r#"{"error":0,"data":{"name":"Demo","plugin":"demo","closed":1,"closed_reason":"security-issue","closed_date":"2026-01-02","vulnerability":[
+                {"uuid":"0123456789abcdef","operator":{"max_version":"2.0","max_operator":"le","unfixed":"1"},"source":[{"id":"CVE-2024-4577","description":"Flaw","link":"https://www.cve.org/x"}],"impact":{"cvss3":{"version":"3.1","vector":"CVSS:3.1/AV:N","score":"9.8"}}}
+            ]}}"#,
+        );
+        write(
+            "premium",
+            r#"{"error":0,"data":{"name":null,"plugin":"premium","vulnerability":null}}"#,
+        );
+        let store = IntelStore::open(&root);
+        let assess = |slug: &str, version: Option<&str>| {
+            store.assess_wordpress(ExtensionKind::Plugin, slug, version)
+        };
+        let affected = assess("demo", Some("1.4"));
+        assert!(affected.cves_checked);
+        assert_eq!(affected.findings.len(), 1);
+        let finding = &affected.findings[0];
+        assert_eq!(finding.cve.as_str(), "CVE-2024-4577");
+        assert!(finding.known_exploited.is_some());
+        assert_eq!(finding.cvss.as_ref().unwrap().severity.as_str(), "CRITICAL");
+        assert_eq!(finding.caveats[0].as_str(), messages::CAVEAT_UNFIXED);
+        assert!(
+            affected.vulnerability_note.as_str().contains(
+                "removed from the WordPress.org directory on 2026-01-02 (security-issue)"
+            )
+        );
+        let clean = assess("demo", Some("2.1"));
+        assert!(clean.cves_checked && clean.findings.is_empty());
+        for (slug, version) in [
+            ("premium", Some("1.0")),
+            ("missing", Some("1.0")),
+            ("demo", None),
+        ] {
+            let unchecked = assess(slug, version);
+            assert!(!unchecked.cves_checked && unchecked.findings.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -466,7 +466,7 @@ fn technologies(report: &ScanReport, full: bool) -> Option<Table> {
                     kev: BTreeSet::new(),
                     checked: false,
                 });
-            group.checked |= technology.was_checked_for_cves();
+            group.checked |= technology.cves_checked;
             group.hosts.insert(host.host.as_str().to_owned());
             for finding in &technology.findings {
                 group.cves.insert(finding.cve.as_str());

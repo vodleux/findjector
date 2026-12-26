@@ -26,6 +26,7 @@ kev = "https://raw.githubusercontent.com/cisagov/kev-data/main/known_exploited_v
 epss = "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz"
 exploitdb = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv"
 eol = "https://endoflife.date/api/v1/products/"
+wpvulnerability = "https://www.wpvulnerability.net/"
 ```
 
 The KEV default is CISA's official GitHub mirror of the catalog, which CISA keeps in sync with cisa.gov; some networks receive HTTP 403 from cisa.gov itself.
