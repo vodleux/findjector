@@ -68,6 +68,35 @@ pub fn write_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
     written
 }
 
+pub fn check_writable(target: &Path) -> io::Result<()> {
+    if fs::read_link(target).is_ok_and(|link| link.starts_with("/proc"))
+        || fs::metadata(target).is_ok_and(|existing| !existing.is_file())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            messages::IO_NOT_A_REGULAR_FILE,
+        ));
+    }
+    let (file, temp_path) = create_temp_file(target)?;
+    drop(file);
+    fs::remove_file(&temp_path)
+}
+
+pub fn same_file_target(left: &Path, right: &Path) -> bool {
+    resolved_target(left) == resolved_target(right)
+}
+
+fn resolved_target(path: &Path) -> PathBuf {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match (fs::canonicalize(parent), path.file_name()) {
+        (Ok(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
 pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     ensure_dir(path)?;
     restrict_existing_dir(path);
@@ -348,6 +377,23 @@ mod tests {
             std::env::temp_dir().join(format!("findjector-fsio-{name}-{:x}", fastrand::u64(..)));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn one_file_is_recognised_under_two_spellings() {
+        let directory = std::env::temp_dir();
+        assert!(same_file_target(
+            Path::new("report.json"),
+            Path::new("./report.json")
+        ));
+        assert!(!same_file_target(
+            &directory.join("report.json"),
+            Path::new("report.json")
+        ));
+        assert!(!same_file_target(
+            Path::new("report.json"),
+            Path::new("report.html")
+        ));
     }
 
     #[test]

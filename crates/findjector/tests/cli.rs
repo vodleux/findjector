@@ -277,3 +277,89 @@ fn several_reports_are_rechecked_together() {
     assert_eq!(std::fs::read(lab.root.join("broken.json")).unwrap(), b"{");
     assert_eq!(run(&[mine, theirs], &["--in-place"]), 0);
 }
+
+fn errors(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn offline_scan<'a>(target: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "scan",
+        target,
+        "--offline",
+        "--no-ports",
+        "--rate",
+        "500",
+        "--max-requests",
+        "20",
+    ];
+    args.extend(extra);
+    args
+}
+
+#[test]
+fn an_unwritable_report_path_stops_the_scan_before_it_starts() {
+    let lab = Lab::new();
+    std::fs::create_dir(lab.root.join("taken")).unwrap();
+    for (flag, path) in [
+        ("--json", "missing/report.json"),
+        ("--html", "taken"),
+        ("--csv", "/dev/null"),
+        ("--sarif", "/dev/stderr"),
+    ] {
+        let output = lab.run(&offline_scan(&lab.target, &[flag, path]));
+        assert_eq!(output.status.code(), Some(1), "{path}");
+        let stderr = errors(&output);
+        assert!(stderr.contains("cannot write"), "{stderr}");
+        assert!(!stderr.contains("[probe]"), "{stderr}");
+    }
+}
+
+#[test]
+fn two_outputs_cannot_share_one_file() {
+    let lab = Lab::new();
+    for extra in [
+        ["--json", "same", "--markdown", "same"],
+        ["--html", "same", "--resume", "./same"],
+        ["--jsonl", "same", "--csv", "same"],
+    ] {
+        let output = lab.run(&offline_scan(&lab.target, &extra));
+        assert_eq!(output.status.code(), Some(1), "{extra:?}");
+        assert!(errors(&output).contains("is also the file of"));
+        assert!(!lab.root.join("same").exists(), "{extra:?}");
+    }
+}
+
+#[test]
+fn a_refused_target_is_named_once_and_has_no_overview() {
+    let lab = Lab::new();
+    std::fs::write(
+        lab.root.join("targets"),
+        format!("ftp://user:hunter2@example.test\n{}\n", lab.target),
+    )
+    .unwrap();
+    let output = lab.run(&[
+        "scan",
+        "-T",
+        "targets",
+        "--offline",
+        "--no-ports",
+        "--rate",
+        "500",
+        "--max-requests",
+        "20",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = errors(&output);
+    assert!(stderr.contains("ftp://***@example.test: "), "{stderr}");
+    assert!(!stderr.contains("hunter2"), "{stderr}");
+    assert_eq!(stderr.matches("unsupported scheme").count(), 1, "{stderr}");
+    assert_eq!(
+        text(&output).matches("Overview").count() + stderr.matches("Overview").count(),
+        1
+    );
+    let output = lab.run(&["scan", "ftp://example.test"]);
+    let all = text(&output) + &errors(&output);
+    assert_eq!(all.matches("unsupported scheme").count(), 1, "{all}");
+    assert!(!all.contains("Overview"), "{all}");
+}

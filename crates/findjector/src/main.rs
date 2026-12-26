@@ -17,7 +17,7 @@ use findjector::messages;
 use findjector::output::{Console, EventSink};
 use findjector::recheck::{self, RecheckPlan};
 use findjector::report::model::ScanReport;
-use findjector::report::{self, diff, print_recheck, print_summary};
+use findjector::report::{self, diff, print_recheck, print_summary, print_warnings};
 use findjector::scan::run_scan;
 
 const EXIT_ERROR: u8 = 1;
@@ -169,6 +169,7 @@ async fn run_scans(console: &Console, settings: &mut Settings, args: &ScanArgs) 
     let cancel = watch_interrupts(console, messages::SCAN_STOPPING);
     let mut failed = false;
     let mut threshold_hit = false;
+    let mut scanned = false;
     for target in &targets {
         if cancel.is_cancelled() {
             break;
@@ -179,13 +180,26 @@ async fn run_scans(console: &Console, settings: &mut Settings, args: &ScanArgs) 
             Ok(plan) => plan,
             Err(error) => {
                 console.error(&error.to_string());
+                if !scanned && let Some(path) = &args.jsonl {
+                    let _ = std::fs::remove_file(path);
+                }
                 return ExitCode::from(EXIT_ERROR);
             }
         };
         plan.events = events.clone();
         let outcome = run_scan(settings, &plan, target, console, &cancel).await;
         console.finish_stages();
-        print_summary(console, &outcome.report);
+        if let Some(reason) = &outcome.refused {
+            print_warnings(console, &outcome.report);
+            if args.targets_file.is_some() {
+                console.error(&messages::target_failed(target, reason));
+            } else {
+                console.error(reason);
+            }
+        } else {
+            scanned = true;
+            print_summary(console, &outcome.report);
+        }
         match outcome.exit_code {
             0 => {}
             EXIT_INTERRUPTED => return exit_code(EXIT_INTERRUPTED),

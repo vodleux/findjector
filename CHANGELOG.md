@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.1 (2026-12-26)
+
+### Fixed
+- A report path that cannot be written stops `scan` and `recheck` before any request is made, instead of losing the report after the whole run.
+- A report path that is not a regular file is refused. Run as root, `--json /dev/null` used to replace the device with a file.
+- Two outputs, or an output and `--jsonl` or `--resume`, can no longer name the same file, where one silently overwrote the other.
+- A target that is refused before the scan starts no longer prints an overview of zeros or repeats its error.
+- With `--targets-file`, the error names the refused target. A user name and password in it are not shown.
+
 ## 0.7.0 (2026-12-26)
 
 ### Added

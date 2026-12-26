@@ -413,7 +413,33 @@ impl ReportOutputs {
             })?;
             outputs.fill_from_directory(directory, stem);
         }
+        outputs.check()?;
         Ok(outputs)
+    }
+
+    fn named(&self) -> impl Iterator<Item = (&'static str, &Path)> {
+        [
+            ("--json", &self.json),
+            ("--markdown", &self.markdown),
+            ("--html", &self.html),
+            ("--sarif", &self.sarif),
+            ("--csv", &self.csv),
+        ]
+        .into_iter()
+        .filter_map(|(field, path)| path.as_deref().map(|path| (field, path)))
+    }
+
+    fn check(&self) -> Result<(), ConfigError> {
+        let mut seen: Vec<(&str, &Path)> = Vec::new();
+        for (field, path) in self.named() {
+            distinct(&seen, field, path)?;
+            fsio::check_writable(path).map_err(|error| ConfigError::InvalidValue {
+                field,
+                detail: messages::output_unwritable(path, &error.to_string()),
+            })?;
+            seen.push((field, path));
+        }
+        Ok(())
     }
 
     pub fn fill_from_directory(&mut self, directory: &Path, stem: &str) {
@@ -423,6 +449,19 @@ impl ReportOutputs {
         self.html.get_or_insert_with(|| path("html"));
         self.sarif.get_or_insert_with(|| path("sarif"));
         self.csv.get_or_insert_with(|| path("csv"));
+    }
+}
+
+fn distinct(seen: &[(&str, &Path)], field: &'static str, path: &Path) -> Result<(), ConfigError> {
+    match seen
+        .iter()
+        .find(|(_, other)| fsio::same_file_target(other, path))
+    {
+        Some((other, _)) => Err(ConfigError::InvalidValue {
+            field,
+            detail: messages::output_same_file(path, other),
+        }),
+        None => Ok(()),
     }
 }
 
@@ -708,6 +747,13 @@ impl Settings {
             crate::sanitize::safe_file_component(args.target.as_deref().unwrap_or_default())
         );
         let outputs = ReportOutputs::from_args(&args.output, &stem)?;
+        let mut files: Vec<(&str, &Path)> = outputs.named().collect();
+        for (field, path) in [("--jsonl", &args.jsonl), ("--resume", &args.resume)] {
+            if let Some(path) = path {
+                distinct(&files, field, path)?;
+                files.push((field, path));
+            }
+        }
         Ok(ScanPlan {
             skip_subdomains: args.no_subdomains,
             skip_passive: args.no_passive,

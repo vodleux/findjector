@@ -31,9 +31,9 @@ It is a single self-contained binary written in Rust, statically linked on Linux
 Every release ships static Linux binaries (x86_64 and aarch64, musl) and macOS binaries (Intel and Apple silicon) with SHA-256 checksums, a CycloneDX SBOM and Sigstore build provenance. Verify a download before running it:
 
 ```sh
-gh attestation verify findjector-v0.7.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify findjector-v0.7.1-x86_64-unknown-linux-musl.tar.gz \
   --repo vodleux/findjector \
-  --source-ref refs/tags/v0.7.0 \
+  --source-ref refs/tags/v0.7.1 \
   --signer-workflow vodleux/findjector/.github/workflows/release.yml
 ```
 

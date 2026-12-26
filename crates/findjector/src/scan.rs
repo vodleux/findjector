@@ -52,6 +52,7 @@ const MAX_LANDING_BYTES: usize = 64 * 1024;
 type ReportWriter = fn(&std::path::Path, &ScanReport) -> std::io::Result<()>;
 
 pub struct ScanOutcome {
+    pub refused: Option<String>,
     pub report: ScanReport,
     pub exit_code: i32,
 }
@@ -100,18 +101,10 @@ fn empty_report(target: &str, started: u64, notes: Vec<Note>) -> ScanReport {
     }
 }
 
-fn failed(
-    console: &Console,
-    target: &str,
-    started: u64,
-    notes: Vec<Note>,
-    message: &str,
-) -> ScanOutcome {
-    console.error(message);
-    let mut all = notes;
-    all.push(Note::warning("scan", message));
+fn refused(target: &str, started: u64, notes: Vec<Note>, message: &str) -> ScanOutcome {
     ScanOutcome {
-        report: empty_report(target, started, all),
+        refused: Some(message.to_owned()),
+        report: empty_report(target, started, notes),
         exit_code: EXIT_ERROR,
     }
 }
@@ -852,13 +845,7 @@ struct Session<'a> {
 
 impl Session<'_> {
     fn fail(self, message: &str) -> ScanOutcome {
-        failed(
-            self.console,
-            self.target_input,
-            self.started,
-            self.notes,
-            message,
-        )
+        refused(self.target_input, self.started, self.notes, message)
     }
 }
 
@@ -1384,7 +1371,11 @@ fn finish(
         (true, true) => EXIT_INTERRUPTED,
         (true, false) => EXIT_OK,
     };
-    ScanOutcome { report, exit_code }
+    ScanOutcome {
+        refused: None,
+        report,
+        exit_code,
+    }
 }
 
 fn judge_login(session: &mut Session<'_>, prepared: &Prepared, hosts: &[HostReport]) {

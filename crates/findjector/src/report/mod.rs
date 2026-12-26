@@ -170,7 +170,7 @@ pub fn print_recheck(
     print_warnings(console, &fresh);
 }
 
-fn print_warnings(console: &Console, report: &ScanReport) {
+pub fn print_warnings(console: &Console, report: &ScanReport) {
     for note in &report.notes {
         if matches!(note.level, model::NoteLevel::Warning) {
             console.warn(note.message.as_str());

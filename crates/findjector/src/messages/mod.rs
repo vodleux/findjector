@@ -129,6 +129,7 @@ pub fn masked_secret(kind: &str, preview: &str, length: usize) -> String {
 }
 
 pub const IO_NOT_A_FILE: &str = "not a regular file";
+pub const IO_NOT_A_REGULAR_FILE: &str = "not a regular file";
 pub const IO_NOT_A_DIRECTORY: &str = "not a directory that can be used safely";
 pub const IO_SYMLINK_DIRECTORY: &str =
     "is a symbolic link; pass the directory it points to instead";
@@ -789,6 +790,25 @@ pub fn rule_bad_key(key: &str) -> String {
 
 pub fn rule_bad_probe_path(path: &str) -> String {
     format!("invalid probe path {path:?}: must be an absolute path on the same origin")
+}
+
+pub fn output_unwritable(path: &Path, detail: &str) -> String {
+    format!("cannot write {}: {detail}", path.display())
+}
+
+pub fn output_same_file(path: &Path, other: &str) -> String {
+    format!("{} is also the file of {other}", path.display())
+}
+
+pub fn target_failed(target: &str, detail: &str) -> String {
+    let shown = match target.rsplit_once('@') {
+        Some((before, after)) => match before.split_once("://") {
+            Some((scheme, _)) => format!("{scheme}://***@{after}"),
+            None => format!("***@{after}"),
+        },
+        None => target.to_owned(),
+    };
+    format!("{shown}: {detail}")
 }
 
 pub fn report_write_failed(kind: &str, detail: &str) -> String {
