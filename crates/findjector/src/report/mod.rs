@@ -15,6 +15,7 @@ use crate::cli::FailLevel;
 use crate::fsio;
 use crate::messages;
 use crate::output::Console;
+use crate::recheck::Changes;
 use crate::sanitize::SafeText;
 use crate::terminal;
 
@@ -136,6 +137,34 @@ pub fn print_summary(console: &Console, report: &ScanReport) {
     }
     let lines = view::render(report, terminal::stdout_width(), terminal::stdout_colour());
     console.block(&lines);
+    print_warnings(console, report);
+}
+
+pub fn print_recheck(
+    console: &Console,
+    before: &ScanReport,
+    after: &ScanReport,
+    changes: &Changes,
+) {
+    if console.is_quiet() {
+        return;
+    }
+    let lines = view::render_recheck(
+        before,
+        after,
+        changes,
+        terminal::stdout_width(),
+        terminal::stdout_colour(),
+    );
+    console.block(&lines);
+    let mut fresh = after.clone();
+    fresh
+        .notes
+        .retain(|note| matches!(note.stage.as_str(), "intel" | "recheck"));
+    print_warnings(console, &fresh);
+}
+
+fn print_warnings(console: &Console, report: &ScanReport) {
     for note in &report.notes {
         if matches!(note.level, model::NoteLevel::Warning) {
             console.warn(note.message.as_str());
@@ -348,6 +377,7 @@ pub mod fixtures {
             started_at: "2026-01-01T00:00:00Z".to_owned(),
             finished_at: "2026-01-01T00:01:00Z".to_owned(),
             duration_seconds: 60,
+            rechecked_at: None,
             interrupted: false,
             settings: SettingsSummary::default(),
             intel_sources: Vec::new(),

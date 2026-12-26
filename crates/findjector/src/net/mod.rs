@@ -21,7 +21,7 @@ use crate::messages;
 use crate::sanitize;
 use crate::scope::{AddressDenied, AddressPolicy, Scope};
 
-use self::decode::{ContentCoding, decode_body, parse_content_coding};
+use self::decode::{decode_body, parse_content_coding};
 use self::dns::{ConnectionCache, DnsError, DnsResolver};
 use self::throttle::{Outcome, Throttle};
 
@@ -520,13 +520,14 @@ impl HttpClient {
 
         let coding = parse_content_coding(headers.get("content-encoding"));
         let decoded = decode_body(&raw, coding, self.limits.max_decoded_bytes);
+        let undecoded = decoded.is_unreadable(coding, truncated || status == 206);
         Ok(HttpResponse {
             url: url.clone(),
             status,
             headers,
             body: decoded.body,
             truncated: truncated || decoded.truncated || decoded.corrupt,
-            undecoded: coding == ContentCoding::Unsupported || decoded.corrupt,
+            undecoded,
             remote_address,
             certificate,
             elapsed: started.elapsed(),

@@ -17,6 +17,12 @@ pub struct Decoded {
     pub corrupt: bool,
 }
 
+impl Decoded {
+    pub fn is_unreadable(&self, coding: ContentCoding, partial: bool) -> bool {
+        coding == ContentCoding::Unsupported || (self.corrupt && (!partial || self.body.is_empty()))
+    }
+}
+
 pub fn parse_content_coding(header: Option<&str>) -> ContentCoding {
     let Some(value) = header else {
         return ContentCoding::Identity;
@@ -160,5 +166,26 @@ mod tests {
         assert!(partial.corrupt);
         assert!(!partial.body.is_empty());
         assert!(partial.body.iter().all(|byte| *byte == b'z'));
+    }
+
+    #[test]
+    fn the_readable_start_of_a_partial_body_is_used() {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let text: String = (0..20_000).map(|index| format!("line {index}\n")).collect();
+        std::io::Write::write_all(&mut encoder, text.as_bytes()).unwrap();
+        let full = encoder.finish().unwrap();
+        let cut = full.get(..full.len() / 2).unwrap();
+        let decoded = decode_body(cut, ContentCoding::Gzip, 1 << 22);
+        assert!(decoded.corrupt && decoded.body.starts_with(b"line 0\nline 1\n"));
+        assert!(!decoded.is_unreadable(ContentCoding::Gzip, true));
+        assert!(decoded.is_unreadable(ContentCoding::Gzip, false));
+        let noise = decode_body(b"not gzip", ContentCoding::Gzip, 100);
+        assert!(noise.is_unreadable(ContentCoding::Gzip, true));
+        let plain = decode_body(b"x", ContentCoding::Unsupported, 100);
+        assert!(plain.is_unreadable(ContentCoding::Unsupported, true));
+        assert!(
+            !decode_body(&full, ContentCoding::Gzip, 1 << 22)
+                .is_unreadable(ContentCoding::Gzip, false)
+        );
     }
 }

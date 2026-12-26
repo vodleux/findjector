@@ -131,7 +131,7 @@ fn apply_outcome(pacing: &mut Pacing, outcome: Outcome, now: Instant) {
             pacing.overload_streak = pacing.overload_streak.saturating_add(1);
             pacing.interval = pacing.interval.saturating_mul(2).min(SLOWEST_INTERVAL);
             let pause = retry_after.unwrap_or(pacing.interval).min(LONGEST_PAUSE);
-            pacing.pause_until = now.checked_add(pause);
+            pacing.pause_until = pacing.pause_until.max(now.checked_add(pause));
         }
         Outcome::TransportFailure => {
             pacing.success_streak = 0;
@@ -232,5 +232,18 @@ mod tests {
         let mut state = pacing(100, now);
         apply_outcome(&mut state, Outcome::TransportFailure, now);
         assert_eq!(state.interval, Duration::from_millis(150));
+    }
+
+    #[test]
+    fn a_later_answer_never_shortens_a_requested_pause() {
+        let now = Instant::now();
+        let mut state = pacing(100, now);
+        let asked = Outcome::Overloaded {
+            retry_after: Some(Duration::from_secs(20)),
+        };
+        apply_outcome(&mut state, asked, now);
+        apply_outcome(&mut state, Outcome::Overloaded { retry_after: None }, now);
+        assert_eq!(state.pause_until, Some(now + Duration::from_secs(20)));
+        assert_eq!(reserve_slot(&mut state, now), Duration::from_secs(20));
     }
 }

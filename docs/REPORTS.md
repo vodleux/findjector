@@ -4,7 +4,7 @@ Every scan prints a summary to standard output and can write five formats. Use `
 
 | Format | Flag | Use |
 | --- | --- | --- |
-| JSON | `--json` | Complete data, input for `findjector diff` and automation |
+| JSON | `--json` | Complete data, input for `findjector diff`, `findjector recheck` and automation |
 | Markdown | `--markdown` | Reading and pasting into tickets |
 | HTML | `--html` | Self-contained report, dark theme, no scripts |
 | SARIF 2.1.0 | `--sarif` | GitHub code scanning and other SARIF viewers |
@@ -17,14 +17,15 @@ Top level:
 
 | Field | Description |
 | --- | --- |
-| `schema_version` | `3`; `findjector diff` also reads version 2 reports |
+| `schema_version` | `3`; `diff` and `recheck` also read version 2 reports |
 | `tool` | Name and version |
 | `target`, `started_at`, `finished_at`, `duration_seconds`, `interrupted` | Run metadata |
+| `rechecked_at` | Only in reports written by `findjector recheck`: when the vulnerability data was matched again |
 | `settings` | Limits and stages used |
 | `intel_sources` | Availability, age and staleness of each intel source |
 | `subdomains` | `records` (name, sources, addresses, CNAME chain, wildcard and live flags), `wildcard`, `takeovers` |
 
-Subdomain `sources` say how a name was found: `target`, `crt_sh`, `cert_spotter`, `archive` (Wayback Machine), `dns` (NS, MX, SOA, SPF, DMARC or SRV records), `cname` (another record's CNAME chain), `certificate` (a TLS certificate seen during the scan), `http` (referenced by a scanned page, script, header or redirect), `permutation` and `wordlist`. Names that only come from `permutation` or `wordlist` are dropped when they match a wildcard; names from `http`, `certificate`, `permutation` or `wordlist` are dropped when they do not resolve.
+Subdomain `sources` say how a name was found: `target`, `crt_sh`, `cert_spotter`, `archive` (Wayback Machine), `dns` (NS, MX, SOA, SPF, DMARC or SRV records), `cname` (another record's CNAME chain), `certificate` (a TLS certificate seen during the scan), `http` (referenced by a scanned page, script, header or redirect), `permutation` and `wordlist`. Names that only come from `permutation` or `wordlist` are dropped when they match a wildcard; when random names share no address, `wildcard.rotating` is `true` and every such name is dropped; names from `http`, `certificate`, `permutation` or `wordlist` are dropped when they do not resolve.
 | `hosts` | One entry per live origin |
 | `notes` | Warnings and information from every stage |
 | `summary` | Counts and edge services. Technologies, versions, CVEs and end-of-life products are counted once per product version, however many hosts run it; paths, posture findings and exposures are counted per host |
@@ -43,6 +44,8 @@ Each technology contains its version, `confidence` and the reason for it, every 
 
 Each finding contains the CVE identifier (or the OSV advisory identifier, or a `WPV-` identifier derived from the WPVulnerability record, when there is no CVE), a statement, the summary, CVSS, CISA KEV data, EPSS, Exploit-DB references, the exact NVD configuration and range, the OSV advisory or the WPVulnerability range that matched, and caveats. CVSS for OSV advisories is computed from their CVSS 3.x vector.
 
+A site can load several versions of one JavaScript library; each version is then a separate entry in `technologies`.
+
 ## Diff
 
 ```sh
@@ -51,7 +54,19 @@ findjector diff old.json new.json --json
 findjector diff old.json new.json --fail-on-new
 ```
 
-The diff lists added and removed subdomains, live hosts, content, technologies, CVE findings, exposures, posture findings and takeover candidates, plus version changes for the same product on the same host. With `--fail-on-new` it exits with code `3` when the newer report adds a CVE finding, exposure, posture finding or takeover candidate.
+The diff lists added and removed subdomains, live hosts, content, technologies, CVE findings, exposures, posture findings and takeover candidates, plus version changes for the same product on the same host and CVEs that are now listed in CISA KEV. With `--fail-on-new` it exits with code `3` when the newer report adds a CVE finding, a KEV listing, exposure, posture finding or takeover candidate.
+
+## Recheck
+
+```sh
+findjector recheck report.json
+findjector recheck report.json -o reports/ --fail-on-new
+findjector recheck report.json --offline
+```
+
+A recheck takes each product and version from the report, refreshes outdated vulnerability data as a scan does and matches again. Everything the scan observed (hosts, paths, versions, exposures) is copied unchanged, and `started_at` still names the scan. Reports written with `-o` are named `findjector-<target>-recheck.<ext>`, so the original is kept.
+
+When the data for a product cannot be loaded, or only part of it is available, its earlier results are kept and a warning names the product. Findings are never dropped for lack of data. Products from custom rules need the same `--rules` as the scan.
 
 ## JSON Lines events
 

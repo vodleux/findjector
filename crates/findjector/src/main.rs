@@ -6,14 +6,18 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use findjector::cancel::Cancel;
-use findjector::cli::{Cli, Command, DiffArgs, RulesAction, RulesArgs, ScanArgs, UpdateArgs};
-use findjector::config::Settings;
+use findjector::cli::{
+    Cli, Command, DiffArgs, RecheckArgs, RulesAction, RulesArgs, ScanArgs, UpdateArgs,
+};
+use findjector::config::{ReportOutputs, Settings};
 use findjector::fingerprint::rules;
 use findjector::fsio;
 use findjector::intel::{Source, UpdateOptions, run_update};
 use findjector::messages;
 use findjector::output::{Console, EventSink};
-use findjector::report::{self, diff, print_summary};
+use findjector::recheck::{self, RecheckPlan};
+use findjector::report::model::ScanReport;
+use findjector::report::{self, diff, print_recheck, print_summary};
 use findjector::scan::run_scan;
 
 const EXIT_ERROR: u8 = 1;
@@ -73,10 +77,23 @@ async fn async_main() -> ExitCode {
             };
             run_update_command(&console, &mut settings, &args).await
         }
+        Command::Recheck(args) => {
+            console.print_banner();
+            let Some(mut settings) = load_settings(&console, cli.config.as_deref()) else {
+                return ExitCode::from(EXIT_ERROR);
+            };
+            match run_recheck_command(&console, &mut settings, &args).await {
+                Ok(code) => code,
+                Err(error) => {
+                    console.error(&error);
+                    ExitCode::from(EXIT_ERROR)
+                }
+            }
+        }
     }
 }
 
-fn collect_targets(args: &ScanArgs) -> Result<Vec<String>, String> {
+fn collect_targets(console: &Console, args: &ScanArgs) -> Result<Vec<String>, String> {
     let mut targets: Vec<String> = args.target.iter().cloned().collect();
     if let Some(path) = &args.targets_file {
         let lines = fsio::read_lines_bounded(
@@ -90,12 +107,13 @@ fn collect_targets(args: &ScanArgs) -> Result<Vec<String>, String> {
         .map_err(|error| {
             messages::targets_file_failed(&path.display().to_string(), &error.to_string())
         })?;
-        for line in lines.lines {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                targets.push(trimmed.to_owned());
-            }
+        if lines.truncated || lines.skipped_long_lines > 0 {
+            console.warn(&messages::targets_file_incomplete(
+                &path.display().to_string(),
+                lines.lines.len(),
+            ));
         }
+        targets.extend(lines.lines);
     }
     let mut seen = BTreeSet::new();
     targets.retain(|target| seen.insert(target.clone()));
@@ -103,11 +121,11 @@ fn collect_targets(args: &ScanArgs) -> Result<Vec<String>, String> {
         return Err(messages::NO_TARGETS.to_owned());
     }
     if targets.len() > 1
-        && (args.json.is_some()
-            || args.markdown.is_some()
-            || args.html.is_some()
-            || args.sarif.is_some()
-            || args.csv.is_some()
+        && (args.output.json.is_some()
+            || args.output.markdown.is_some()
+            || args.output.html.is_some()
+            || args.output.sarif.is_some()
+            || args.output.csv.is_some()
             || args.resume.is_some())
     {
         return Err(messages::MULTI_TARGET_OUTPUTS.to_owned());
@@ -115,8 +133,24 @@ fn collect_targets(args: &ScanArgs) -> Result<Vec<String>, String> {
     Ok(targets)
 }
 
+fn watch_interrupts(console: &Console, message: &'static str) -> Cancel {
+    let cancel = Cancel::new();
+    let flag = cancel.clone();
+    let console = console.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            flag.cancel();
+            console.warn(message);
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(EXIT_FORCED);
+            }
+        }
+    });
+    cancel
+}
+
 async fn run_scans(console: &Console, settings: &mut Settings, args: &ScanArgs) -> ExitCode {
-    let targets = match collect_targets(args) {
+    let targets = match collect_targets(console, args) {
         Ok(targets) => targets,
         Err(error) => {
             console.error(&error);
@@ -139,18 +173,7 @@ async fn run_scans(console: &Console, settings: &mut Settings, args: &ScanArgs) 
     if !console.is_quiet() {
         console.warn(messages::AUTHORIZED_USE_REMINDER);
     }
-    let cancel = Cancel::new();
-    let cancel_flag = cancel.clone();
-    let signal_console = console.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            cancel_flag.cancel();
-            signal_console.warn(messages::SCAN_STOPPING);
-            if tokio::signal::ctrl_c().await.is_ok() {
-                std::process::exit(EXIT_FORCED);
-            }
-        }
-    });
+    let cancel = watch_interrupts(console, messages::SCAN_STOPPING);
     let mut failed = false;
     let mut threshold_hit = false;
     for target in &targets {
@@ -210,7 +233,7 @@ async fn run_update_command(
     settings: &mut Settings,
     args: &UpdateArgs,
 ) -> ExitCode {
-    if let Err(error) = settings.apply_update_args(args) {
+    if let Err(error) = settings.apply_resolver(args.resolver.as_deref()) {
         console.error(&error.to_string());
         return ExitCode::from(EXIT_ERROR);
     }
@@ -276,13 +299,49 @@ async fn run_update_command(
     }
 }
 
-fn run_diff(console: &Console, args: &DiffArgs) -> ExitCode {
-    let load = |path: &std::path::Path| {
-        report::read_json(path).map_err(|error| {
-            messages::report_read_failed(&path.display().to_string(), &error.to_string())
-        })
+async fn run_recheck_command(
+    console: &Console,
+    settings: &mut Settings,
+    args: &RecheckArgs,
+) -> Result<ExitCode, String> {
+    settings
+        .apply_resolver(args.resolver.as_deref())
+        .map_err(|error| error.to_string())?;
+    let rules = rules::load(&args.rules).map_err(|error| error.to_string())?;
+    let before = read_report(&args.report)?;
+    let plan = RecheckPlan {
+        offline: args.offline,
+        outputs: ReportOutputs::from_args(&args.output, &recheck::output_stem(&before))
+            .map_err(|error| error.to_string())?,
     };
-    let (before, after) = match (load(&args.before), load(&args.after)) {
+    let cancel = watch_interrupts(console, messages::RECHECK_STOPPING);
+    let outcome = recheck::run_recheck(settings, &plan, &rules, &before, console, &cancel).await;
+    console.finish_stages();
+    if outcome.interrupted {
+        console.warn(messages::RECHECK_INTERRUPTED);
+        return Ok(exit_code(EXIT_INTERRUPTED));
+    }
+    print_recheck(console, &before, &outcome.report, &outcome.changes);
+    if !outcome.written {
+        return Ok(ExitCode::from(EXIT_ERROR));
+    }
+    let above = args.fail_on.is_some_and(|level| {
+        report::worst_level(&outcome.report).is_some_and(|worst| worst >= level)
+    });
+    if above || (args.fail_on_new && outcome.changes.needs_attention()) {
+        return Ok(ExitCode::from(EXIT_FINDINGS));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn read_report(path: &std::path::Path) -> Result<ScanReport, String> {
+    report::read_json(path).map_err(|error| {
+        messages::report_read_failed(&path.display().to_string(), &error.to_string())
+    })
+}
+
+fn run_diff(console: &Console, args: &DiffArgs) -> ExitCode {
+    let (before, after) = match (read_report(&args.before), read_report(&args.after)) {
         (Ok(before), Ok(after)) => (before, after),
         (Err(error), _) | (_, Err(error)) => {
             console.error(&error);

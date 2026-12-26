@@ -69,6 +69,12 @@ pub fn write_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    ensure_dir(path)?;
+    restrict_existing_dir(path);
+    Ok(())
+}
+
+pub fn ensure_dir(path: &Path) -> io::Result<()> {
     if let Ok(existing) = fs::symlink_metadata(path) {
         if existing.file_type().is_symlink() {
             return Err(io::Error::new(
@@ -77,7 +83,6 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
             ));
         }
         if existing.is_dir() {
-            restrict_existing_dir(path);
             return Ok(());
         }
         return Err(io::Error::new(
@@ -147,6 +152,17 @@ fn restrict_existing_dir(path: &Path) {
 
 #[cfg(not(unix))]
 fn restrict_existing_dir(_path: &Path) {}
+
+#[cfg(unix)]
+pub fn is_sticky_dir(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o1000 != 0)
+}
+
+#[cfg(not(unix))]
+pub fn is_sticky_dir(_path: &Path) -> bool {
+    false
+}
 
 #[cfg(unix)]
 fn restrict_dir(directory: &File) -> io::Result<()> {
@@ -261,8 +277,11 @@ pub struct BoundedLines {
 
 pub fn read_lines_bounded(path: &Path, limits: &LineLimits) -> io::Result<BoundedLines> {
     let file = open_regular_file(path)?;
+    let oversized = file.metadata()?.len() > limits.max_file_bytes;
     let reader = BufReader::new(file.take(limits.max_file_bytes));
-    Ok(collect_lines(reader, limits))
+    let mut lines = collect_lines(reader, limits);
+    lines.truncated |= oversized;
+    Ok(lines)
 }
 
 pub fn collect_lines<R: BufRead>(mut reader: R, limits: &LineLimits) -> BoundedLines {
@@ -365,6 +384,27 @@ mod tests {
     }
 
     #[test]
+    fn a_file_over_the_byte_limit_is_marked_as_truncated() {
+        let dir = std::env::temp_dir().join(format!("findjector-lines-{}", fastrand::u64(..)));
+        ensure_private_dir(&dir).unwrap();
+        let path = dir.join("lines.txt");
+        fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let read = |max_file_bytes: u64, max_lines: usize| {
+            let limits = LineLimits {
+                max_file_bytes,
+                max_line_bytes: 100,
+                max_lines,
+            };
+            let result = read_lines_bounded(&path, &limits).unwrap();
+            (result.lines.len(), result.truncated)
+        };
+        assert_eq!(read(14, 10), (3, false));
+        assert_eq!(read(8, 10), (2, true));
+        assert_eq!(read(14, 2), (2, true));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn line_reader_skips_long_lines_comments_and_blanks() {
         let limits = LineLimits {
             max_file_bytes: 1024,
@@ -446,8 +486,13 @@ mod tests {
         let loose = dir.join("loose");
         fs::create_dir(&loose).unwrap();
         fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_dir(&loose).unwrap();
+        assert_eq!(mode(&loose), 0o755);
         ensure_private_dir(&loose).unwrap();
         assert_eq!(mode(&loose), 0o700);
+        let created = dir.join("created");
+        ensure_dir(&created).unwrap();
+        assert_eq!(mode(&created), 0o700);
         let shared = dir.join("shared");
         fs::create_dir(&shared).unwrap();
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();

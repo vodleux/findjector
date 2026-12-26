@@ -15,6 +15,7 @@ pub mod messages;
 pub mod net;
 pub mod output;
 pub mod posture;
+pub mod recheck;
 pub mod report;
 pub mod sanitize;
 pub mod scan;

@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::cancel::Cancel;
 use crate::clock;
-use crate::config::{ContentSettings, ScanPlan, Settings};
+use crate::config::{ContentSettings, ReportOutputs, ScanPlan, Settings};
 use crate::discovery::content;
 use crate::discovery::content::{ExploreOutcome, ExploreRequest};
 use crate::discovery::probe::{self, LiveOrigin};
@@ -17,6 +17,7 @@ use crate::discovery::wordlist::{Wordlist, WordlistKind, load as load_wordlist};
 use crate::exposure;
 use crate::fingerprint::rules::{self, RuleSet};
 use crate::fingerprint::{self, Collector, wordpress};
+use crate::intel::Assessment;
 use crate::intel::IntelStore;
 use crate::intel::cache;
 use crate::intel::update::{self, RefreshPlan, Source, refresh_for_scan};
@@ -57,11 +58,12 @@ struct HostJob {
     rules: Arc<RuleSet>,
     skip_content: bool,
     skip_exposure: bool,
+    entry: Option<Url>,
     seeds: Vec<Url>,
     cancel: Cancel,
 }
 
-fn tool_info() -> ToolInfo {
+pub(crate) fn tool_info() -> ToolInfo {
     ToolInfo {
         name: messages::PRODUCT_NAME.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -77,6 +79,7 @@ fn empty_report(target: &str, started: u64, notes: Vec<Note>) -> ScanReport {
         started_at: clock::format_rfc3339(started),
         finished_at: clock::format_rfc3339(finished),
         duration_seconds: finished.saturating_sub(started),
+        rechecked_at: None,
         interrupted: false,
         settings: SettingsSummary::default(),
         intel_sources: Vec::new(),
@@ -151,6 +154,7 @@ async fn run_host(job: HostJob) -> (HostReport, BTreeSet<String>) {
         rules,
         skip_content,
         skip_exposure,
+        entry,
         seeds,
         cancel,
     } = job;
@@ -176,6 +180,7 @@ async fn run_host(job: HostJob) -> (HostReport, BTreeSet<String>) {
                 concurrency,
                 words,
                 wordlist_enabled: true,
+                entry,
                 seeds,
                 cancel: cancel.clone(),
             },
@@ -199,6 +204,12 @@ async fn run_host(job: HostJob) -> (HostReport, BTreeSet<String>) {
     let wordpress_detected = collector.is_detected("wordpress");
     let mut technologies = collector.finish();
     if wordpress_detected && !wordpress_slugs.is_empty() && healthy(&client) {
+        if wordpress_slugs.is_full() {
+            notes.push(Note::warning(
+                "wordpress",
+                &messages::wordpress_extensions_capped(wordpress_slugs.len()),
+            ));
+        }
         let (extensions, requests) =
             wordpress::enumerate(&client, &live.origin, &wordpress_slugs, &cancel).await;
         extra_requests = extra_requests.saturating_add(requests);
@@ -328,25 +339,32 @@ fn outdated_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> 
     }
 }
 
+pub(crate) fn assess_technology(
+    technology: &Technology,
+    rules: &RuleSet,
+    store: &IntelStore,
+) -> Option<Assessment> {
+    let version = technology.version.as_ref().map(SafeText::as_str);
+    if let Some((kind, slug)) = wordpress::parse_product(&technology.product) {
+        return Some(store.assess_wordpress(kind, slug, version));
+    }
+    let product = rules
+        .find(&technology.product)
+        .and_then(|index| rules.product(index))?;
+    Some(store.assess(
+        product,
+        version,
+        technology.confidence,
+        technology.distribution_hint.is_some(),
+    ))
+}
+
 fn enrich(hosts: &mut [HostReport], rules: &RuleSet, store: &IntelStore) {
     for technology in hosts
         .iter_mut()
         .flat_map(|host| host.technologies.iter_mut())
     {
-        let version = technology.version.as_ref().map(SafeText::as_str);
-        let assessment = if let Some((kind, slug)) = wordpress::parse_product(&technology.product) {
-            store.assess_wordpress(kind, slug, version)
-        } else if let Some(product) = rules
-            .find(&technology.product)
-            .and_then(|index| rules.product(index))
-        {
-            store.assess(
-                product,
-                version,
-                technology.confidence,
-                technology.distribution_hint.is_some(),
-            )
-        } else {
+        let Some(assessment) = assess_technology(technology, rules, store) else {
             continue;
         };
         technology.cpe = assessment.cpe;
@@ -399,9 +417,12 @@ fn save_checkpoint(path: Option<&PathBuf>, checkpoint: &Checkpoint, console: &Co
     }
 }
 
-fn write_outputs(plan: &ScanPlan, report: &ScanReport, console: &Console) -> bool {
+pub(crate) fn write_outputs(
+    outputs: &ReportOutputs,
+    report: &ScanReport,
+    console: &Console,
+) -> bool {
     let mut ok = true;
-    let outputs = &plan.outputs;
     let writers: [(&Option<PathBuf>, &str, ReportWriter); 5] = [
         (&outputs.json, "JSON", report::write_json),
         (&outputs.markdown, "Markdown", report::write_markdown),
@@ -519,11 +540,16 @@ type HostAddresses = BTreeMap<String, Vec<IpAddr>>;
 
 fn cap_hosts(
     mut names: Vec<String>,
+    domain: &str,
     already: usize,
     max_hosts: usize,
     notes: &mut Vec<Note>,
 ) -> Vec<String> {
-    names.sort();
+    names.sort_by(|left, right| {
+        report::host_rank(left, domain)
+            .cmp(&report::host_rank(right, domain))
+            .then_with(|| left.cmp(right))
+    });
     names.dedup();
     let room = max_hosts.saturating_sub(already);
     if names.len() > room {
@@ -556,6 +582,7 @@ struct HostScan<'a> {
     rules: &'a Arc<RuleSet>,
     words: Arc<Vec<String>>,
     archived: &'a BTreeMap<String, Vec<Url>>,
+    entry: Option<&'a Url>,
     target: &'a str,
     cancel: &'a Cancel,
 }
@@ -589,6 +616,10 @@ async fn scan_hosts(
             tasks.spawn(run_host(HostJob {
                 client: Arc::clone(scan.client),
                 addresses: addresses.get(&origin.host).cloned().unwrap_or_default(),
+                entry: scan
+                    .entry
+                    .filter(|entry| entry.host_str() == origin.origin.host_str())
+                    .cloned(),
                 live: origin,
                 settings: scan.settings.content.clone(),
                 concurrency: scan.settings.throttle.max_concurrency,
@@ -663,18 +694,18 @@ fn group_archived(urls: Vec<Url>, limit_per_host: usize) -> BTreeMap<String, Vec
     grouped
 }
 
-async fn apply_intel(
+pub(crate) async fn refresh_intel(
     settings: &Settings,
-    plan: &ScanPlan,
+    offline: bool,
     rules: &RuleSet,
-    hosts: &mut [HostReport],
+    hosts: &[HostReport],
     cancel: &Cancel,
     console: &Console,
     notes: &mut Vec<Note>,
-) -> Vec<IntelSourceStatus> {
-    let mut store = IntelStore::open(&settings.cache_dir);
-    if !plan.offline && !cancel.is_cancelled() {
-        let refresh = outdated_intel(hosts, rules, &store);
+) -> IntelStore {
+    if !offline && !cancel.is_cancelled() {
+        let cached = IntelStore::without_tables(&settings.cache_dir);
+        let refresh = outdated_intel(hosts, rules, &cached);
         if !refresh.is_empty() {
             let feeds: Vec<&str> = refresh.feeds.iter().map(|feed| feed.name()).collect();
             console.stage(
@@ -690,18 +721,9 @@ async fn apply_intel(
                 ),
             );
             notes.extend(refresh_for_scan(settings, &refresh, cancel).await);
-            store = IntelStore::open(&settings.cache_dir);
         }
     }
-    enrich(hosts, rules, &store);
-    for line in store.notes() {
-        notes.push(Note::warning("intel", &line));
-    }
-    let sources = store.source_status();
-    if !sources.iter().any(|row| row.available) {
-        notes.push(Note::warning("intel", messages::INTEL_CACHE_MISSING));
-    }
-    sources
+    IntelStore::open(&settings.cache_dir)
 }
 
 struct WordlistSizes {
@@ -914,6 +936,7 @@ async fn map_and_scan(session: &mut Session<'_>, prepared: &mut Prepared) -> Sur
         rules: &prepared.rules,
         words,
         archived: &archived,
+        entry: prepared.target.entry.as_ref(),
         target: session.target_input,
         cancel: session.cancel,
     };
@@ -925,7 +948,7 @@ async fn map_and_scan(session: &mut Session<'_>, prepared: &mut Prepared) -> Sur
     let rounds = if prepared.run_subdomains {
         session.settings.subdomains.discovery_rounds
     } else {
-        0
+        1
     };
     for round in 0..=rounds {
         if session.cancel.is_cancelled() {
@@ -942,6 +965,7 @@ async fn map_and_scan(session: &mut Session<'_>, prepared: &mut Prepared) -> Sur
             .collect();
         let fresh = cap_hosts(
             fresh,
+            &prepared.domain,
             probed.len(),
             session.settings.max_hosts,
             &mut session.notes,
@@ -967,6 +991,10 @@ async fn map_and_scan(session: &mut Session<'_>, prepared: &mut Prepared) -> Sur
         any_live |= !live.is_empty();
         bodies.extend(landing_bodies(&live));
         let certificate = certificate_names(&live);
+        let redirected: Vec<String> = referenced
+            .iter()
+            .filter_map(|name| subdomain::normalize_name(name, &prepared.scope))
+            .collect();
         referenced.extend(
             scan_hosts(
                 &host_scan,
@@ -980,7 +1008,8 @@ async fn map_and_scan(session: &mut Session<'_>, prepared: &mut Prepared) -> Sur
             .await,
         );
         let Some(expansion) = expansion.as_mut() else {
-            break;
+            names = redirected;
+            continue;
         };
         if round == rounds || session.cancel.is_cancelled() {
             break;
@@ -1081,6 +1110,7 @@ fn finish(
         started_at: clock::format_rfc3339(session.started),
         finished_at: clock::format_rfc3339(finished),
         duration_seconds: finished.saturating_sub(session.started),
+        rechecked_at: None,
         interrupted,
         settings: settings_summary(
             session.settings,
@@ -1105,7 +1135,7 @@ fn finish(
             "subdomains": report.subdomains,
         }));
     }
-    let written = write_outputs(session.plan, &report, session.console);
+    let written = write_outputs(&session.plan.outputs, &report, session.console);
     if written && !interrupted {
         prepared.checkpoint.completed = true;
         prepared.checkpoint.subdomains = None;
@@ -1148,16 +1178,18 @@ pub async fn run_scan(
         subdomains,
         mut hosts,
     } = map_and_scan(&mut session, &mut prepared).await;
-    let intel_sources = apply_intel(
+    let store = refresh_intel(
         settings,
-        plan,
+        plan.offline,
         &prepared.rules,
-        &mut hosts,
+        &hosts,
         cancel,
         console,
         &mut session.notes,
     )
     .await;
+    enrich(&mut hosts, &prepared.rules, &store);
+    let intel_sources = store.finish(&mut session.notes);
     if let Some(events) = &plan.events {
         for host in &hosts {
             events.emit(&serde_json::json!({
@@ -1173,7 +1205,28 @@ pub async fn run_scan(
 
 #[cfg(test)]
 mod tests {
+    use super::{Note, cap_hosts};
     use crate::report::host_rank;
+
+    #[test]
+    fn the_target_itself_survives_the_host_cap() {
+        let names = || {
+            ["api", "admin", "www", "blog"]
+                .map(|label| format!("{label}.zeta.test"))
+                .into_iter()
+                .chain(["zeta.test".to_owned(), "api.zeta.test".to_owned()])
+                .collect::<Vec<_>>()
+        };
+        let mut notes: Vec<Note> = Vec::new();
+        assert_eq!(
+            cap_hosts(names(), "zeta.test", 0, 3, &mut notes),
+            ["zeta.test", "www.zeta.test", "admin.zeta.test"]
+        );
+        assert_eq!(notes.len(), 1);
+        assert_eq!(cap_hosts(names(), "zeta.test", 1, 6, &mut notes).len(), 5);
+        assert_eq!(notes.len(), 1);
+        assert!(cap_hosts(names(), "zeta.test", 6, 6, &mut notes).is_empty());
+    }
 
     #[test]
     fn target_host_ranks_before_its_subdomains() {

@@ -57,6 +57,7 @@ pub const REPORT_ASSESSMENT: &str = "Assessment";
 pub const REPORT_SIGNAL: &str = "Signal";
 pub const REPORT_AT: &str = "at";
 pub const REPORT_CVE_FINDINGS: &str = "CVE findings";
+pub const REPORT_NEWLY_EXPLOITED: &str = "Now listed in CISA KEV";
 pub const REPORT_HOST: &str = "Host";
 pub const REPORT_DETAILS: &str = "Details";
 pub const REPORT_HTTP_STATUS: &str = "HTTP status";
@@ -76,6 +77,7 @@ pub const REPORT_SOURCES: &str = "Sources";
 pub const REPORT_REASON: &str = "Reason";
 pub const REPORT_STARTED: &str = "Started";
 pub const REPORT_FINISHED: &str = "Finished";
+pub const REPORT_RECHECKED: &str = "Rechecked";
 pub const REPORT_DURATION: &str = "Duration";
 pub const REPORT_TOOL: &str = "Tool";
 pub const REPORT_INTEL_SOURCES: &str = "Intel sources";
@@ -101,6 +103,10 @@ pub fn report_title(product: &str, target: &str) -> String {
 
 pub fn report_diff_title(product: &str, before: &str, after: &str) -> String {
     format!("{product} diff: {before} → {after}")
+}
+
+pub fn report_rechecked(time: &str) -> String {
+    format!(" · rechecked {time}")
 }
 
 pub fn report_duration_seconds(seconds: u64) -> String {

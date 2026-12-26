@@ -1,6 +1,7 @@
 #![no_main]
 
-use findjector::intel::{epss, exploitdb, nvd, osv};
+use findjector::intel::version::{Version, VersionScheme};
+use findjector::intel::{epss, exploitdb, nvd, osv, wpvuln};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -17,6 +18,27 @@ fuzz_target!(|data: &[u8]| {
                 && let Some(score) = osv::cvss3_base_score(vector)
             {
                 assert!((0.0..=10.0).contains(&score));
+            }
+        }
+    }
+    if let Ok(response) = serde_json::from_slice::<wpvuln::WpResponse>(data)
+        && let Some(extension) = &response.data
+    {
+        for text in ["0.0.1", "5.8.4", "10"] {
+            let Some(version) = Version::parse(text, VersionScheme::Generic) else {
+                continue;
+            };
+            let found = wpvuln::matches(extension, &version);
+            for (id, entry) in &found.with_cve {
+                assert!(nvd::is_valid_cve_id(id));
+                let _ = (entry.summary(), entry.score(), entry.advisory_link());
+            }
+            for entry in &found.without_cve {
+                assert!(
+                    entry
+                        .local_id()
+                        .is_none_or(|id| id.starts_with(wpvuln::ID_PREFIX))
+                );
             }
         }
     }

@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -11,7 +12,8 @@ use crate::report::model::{Confidence, SignalRecord, Technology};
 use crate::sanitize::SafeText;
 
 const MAX_SLUG_CHARS: usize = 80;
-const MAX_ENUMERATED: usize = 30;
+const MAX_BASE_BYTES: usize = 256;
+const CONTENT_SEGMENT: &str = "/wp-content/";
 const README_SCAN_BYTES: usize = 128 * 1024;
 const MAX_PLAUSIBLE_MAJOR: u64 = 1_000;
 
@@ -68,10 +70,16 @@ pub fn parse_product(product: &str) -> Option<(ExtensionKind, &str)> {
     valid_slug(slug).then_some((kind, slug))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    directory: String,
+    local: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct SlugTracker {
     limit: usize,
-    found: BTreeSet<(ExtensionKind, String)>,
+    found: BTreeMap<(ExtensionKind, String), Place>,
 }
 
 fn valid_slug(slug: &str) -> bool {
@@ -87,15 +95,12 @@ impl SlugTracker {
     pub fn new(limit: usize) -> Self {
         Self {
             limit,
-            found: BTreeSet::new(),
+            found: BTreeMap::new(),
         }
     }
 
-    pub fn observe_path(&mut self, path: &str) {
-        if self.found.len() >= self.limit {
-            return;
-        }
-        let Some(rest) = path.split("/wp-content/").nth(1) else {
+    pub fn observe_path(&mut self, path: &str, local: bool) {
+        let Some((base, rest)) = path.split_once(CONTENT_SEGMENT) else {
             return;
         };
         let mut parts = rest.split('/');
@@ -111,17 +116,49 @@ impl SlugTracker {
             return;
         }
         let lowered = slug.to_ascii_lowercase();
-        if valid_slug(&lowered) {
-            self.found.insert((kind, lowered));
+        if !valid_slug(&lowered) {
+            return;
+        }
+        let base = if local && base.len() <= MAX_BASE_BYTES {
+            base
+        } else {
+            ""
+        };
+        let place = Place {
+            directory: format!("{base}{CONTENT_SEGMENT}{}/{slug}/", kind.directory()),
+            local,
+        };
+        let full = self.is_full();
+        match self.found.entry((kind, lowered)) {
+            Entry::Occupied(mut known) => {
+                if local && !known.get().local {
+                    known.insert(place);
+                }
+            }
+            Entry::Vacant(slot) => {
+                if !full {
+                    slot.insert(place);
+                }
+            }
         }
     }
 
-    pub fn entries(&self) -> impl Iterator<Item = &(ExtensionKind, String)> {
-        self.found.iter()
+    pub fn entries(&self) -> impl Iterator<Item = (ExtensionKind, &str, &Place)> {
+        self.found
+            .iter()
+            .map(|((kind, slug), place)| (*kind, slug.as_str(), place))
     }
 
     pub fn is_empty(&self) -> bool {
         self.found.is_empty()
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.found.len() >= self.limit
+    }
+
+    pub fn len(&self) -> usize {
+        self.found.len()
     }
 }
 
@@ -263,13 +300,11 @@ pub async fn enumerate(
 ) -> (Vec<Technology>, usize) {
     let mut output = Vec::new();
     let mut requests = 0_usize;
-    for (kind, slug) in slugs.entries().take(MAX_ENUMERATED) {
+    for (kind, slug, place) in slugs.entries() {
         if cancel.is_cancelled() {
             break;
         }
-        let seen_at = origin
-            .join(&format!("wp-content/{}/{slug}/", kind.directory()))
-            .ok();
+        let seen_at = origin.join(&place.directory).ok();
         let mut signals = Vec::new();
         if let Some(url) = &seen_at {
             signals.push(SignalRecord {
@@ -281,19 +316,17 @@ pub async fn enumerate(
         let mut metadata = Metadata::default();
         let mut source_file = "";
         for file in kind.metadata_files() {
-            let Ok(url) = origin.join(&format!("wp-content/{}/{slug}/{file}", kind.directory()))
-            else {
+            let Ok(url) = origin.join(&format!("{}{file}", place.directory)) else {
                 break;
             };
-            if !client.scope().contains_url(&url) {
+            if !client.scope().contains_url(&url) || client.is_unhealthy(origin) {
                 break;
             }
             requests = requests.saturating_add(1);
             let Ok(response) = client.get(&url).await else {
                 break;
             };
-            let Some(found) =
-                metadata_text(&response).and_then(|text| parse_metadata(*kind, &text))
+            let Some(found) = metadata_text(&response).and_then(|text| parse_metadata(kind, &text))
             else {
                 if response.status == 404 {
                     continue;
@@ -315,8 +348,11 @@ pub async fn enumerate(
             source_file = file;
             break;
         }
+        if !place.local && source_file.is_empty() {
+            continue;
+        }
         output.push(technology(
-            *kind,
+            kind,
             slug,
             metadata.version.as_deref(),
             source_file,
@@ -330,23 +366,76 @@ pub async fn enumerate(
 mod tests {
     use super::*;
 
+    fn found(tracker: &SlugTracker) -> Vec<(ExtensionKind, &str, &str)> {
+        tracker
+            .entries()
+            .map(|(kind, slug, place)| (kind, slug, place.directory.as_str()))
+            .collect()
+    }
+
     #[test]
     fn slugs_are_extracted_from_content_paths() {
         let mut tracker = SlugTracker::new(10);
-        tracker.observe_path("/wp-content/plugins/contact-form-7/includes/js/index.js");
-        tracker.observe_path("/blog/wp-content/themes/twentytwentyfour/style.css");
-        tracker.observe_path("/wp-content/plugins/");
-        tracker.observe_path("/wp-content/plugins/calibrationtoken/");
-        tracker.observe_path("/wp-content/plugins/Bad Slug/x.js");
-        tracker.observe_path("/wp-content/uploads/2024/01/a.png");
-        tracker.observe_path("/wp-content/plugins/../../etc/x");
-        let entries: Vec<_> = tracker.entries().cloned().collect();
+        for path in [
+            "/wp-content/plugins/contact-form-7/includes/js/index.js",
+            "/blog/wp-content/themes/twentytwentyfour/style.css",
+            "/wp-content/plugins/LayerSlider/static/x.js",
+            "/wp-content/plugins/",
+            "/wp-content/plugins/calibrationtoken/",
+            "/wp-content/plugins/Bad Slug/x.js",
+            "/wp-content/uploads/2024/01/a.png",
+            "/wp-content/plugins/../../etc/x",
+        ] {
+            tracker.observe_path(path, true);
+        }
         assert_eq!(
-            entries,
-            vec![
-                (ExtensionKind::Plugin, "contact-form-7".to_owned()),
-                (ExtensionKind::Theme, "twentytwentyfour".to_owned()),
+            found(&tracker),
+            [
+                (
+                    ExtensionKind::Plugin,
+                    "contact-form-7",
+                    "/wp-content/plugins/contact-form-7/"
+                ),
+                (
+                    ExtensionKind::Plugin,
+                    "layerslider",
+                    "/wp-content/plugins/LayerSlider/"
+                ),
+                (
+                    ExtensionKind::Theme,
+                    "twentytwentyfour",
+                    "/blog/wp-content/themes/twentytwentyfour/"
+                ),
             ]
+        );
+    }
+
+    #[test]
+    fn a_path_on_the_site_replaces_one_from_another_host() {
+        let mut tracker = SlugTracker::new(1);
+        tracker.observe_path("/example.test/wp-content/plugins/Demo/a.js", false);
+        assert_eq!(
+            found(&tracker),
+            [(ExtensionKind::Plugin, "demo", "/wp-content/plugins/Demo/")]
+        );
+        assert!(tracker.entries().all(|(_, _, place)| !place.local));
+        assert!(tracker.is_full());
+        tracker.observe_path("/blog/wp-content/plugins/demo/a.js", true);
+        tracker.observe_path("/other/wp-content/plugins/demo/a.js", true);
+        assert_eq!(
+            found(&tracker),
+            [(
+                ExtensionKind::Plugin,
+                "demo",
+                "/blog/wp-content/plugins/demo/"
+            )]
+        );
+        let long = format!("/{}/wp-content/plugins/x/a.js", "a".repeat(MAX_BASE_BYTES));
+        let mut tracker = SlugTracker::new(1);
+        tracker.observe_path(&long, true);
+        assert_eq!(
+            found(&tracker),
+            [(ExtensionKind::Plugin, "x", "/wp-content/plugins/x/")]
         );
     }
 
@@ -354,9 +443,11 @@ mod tests {
     fn tracker_respects_its_limit() {
         let mut tracker = SlugTracker::new(2);
         for index in 0..10 {
-            tracker.observe_path(&format!("/wp-content/plugins/p{index}/a.js"));
+            assert_eq!(tracker.is_full(), index >= 2);
+            tracker.observe_path(&format!("/wp-content/plugins/p{index}/a.js"), true);
         }
-        assert_eq!(tracker.entries().count(), 2);
+        assert_eq!(tracker.len(), 2);
+        assert!(!tracker.is_empty());
     }
 
     #[test]

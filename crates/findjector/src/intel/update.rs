@@ -30,6 +30,7 @@ const NVD_PAUSE_WITH_KEY: Duration = Duration::from_millis(700);
 const NVD_BACKOFF: Duration = Duration::from_secs(35);
 const NVD_RETRIES: usize = 2;
 const OSV_MAX_PAGES: usize = 10;
+const MAX_WORDPRESS_LOOKUPS: usize = 1_000;
 const MAX_WORDPRESS_FAILURES: usize = 3;
 const OSV_PAUSE: Duration = Duration::from_millis(200);
 
@@ -666,7 +667,13 @@ async fn refresh_wordpress(
 ) -> Vec<Note> {
     let mut notes = Vec::new();
     let mut failures = 0_usize;
-    for (kind, slug) in extensions {
+    if extensions.len() > MAX_WORDPRESS_LOOKUPS {
+        notes.push(Note::warning(
+            "intel",
+            &messages::wordpress_lookups_capped(MAX_WORDPRESS_LOOKUPS, extensions.len()),
+        ));
+    }
+    for (kind, slug) in extensions.iter().take(MAX_WORDPRESS_LOOKUPS) {
         if cancel.is_cancelled() || failures >= MAX_WORDPRESS_FAILURES {
             break;
         }

@@ -213,32 +213,37 @@ fn random_label() -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Wildcard {
     addresses: BTreeSet<IpAddr>,
+    rotating: bool,
 }
 
 impl Wildcard {
     fn from_probes(probes: &[Option<Vec<IpAddr>>]) -> Option<Self> {
         let mut shared: Option<BTreeSet<IpAddr>> = None;
+        let mut all = BTreeSet::new();
         for probe in probes {
             let addresses: BTreeSet<IpAddr> = probe.as_ref()?.iter().copied().collect();
             if addresses.is_empty() {
                 return None;
             }
+            all.extend(addresses.iter().copied());
             shared = Some(match shared {
                 None => addresses,
                 Some(previous) => previous.intersection(&addresses).copied().collect(),
             });
         }
-        shared
-            .filter(|addresses| !addresses.is_empty())
-            .map(|addresses| Self { addresses })
+        shared.map(|addresses| Self {
+            rotating: addresses.is_empty(),
+            addresses: all,
+        })
     }
 
     fn matches(&self, resolution: &Resolution) -> bool {
         !resolution.addresses.is_empty()
-            && resolution
-                .addresses
-                .iter()
-                .all(|address| self.addresses.contains(address))
+            && (self.rotating
+                || resolution
+                    .addresses
+                    .iter()
+                    .all(|address| self.addresses.contains(address)))
     }
 }
 
@@ -621,6 +626,7 @@ impl Expansion {
                 .iter()
                 .filter_map(|text| text.parse().ok())
                 .collect(),
+            rotating: info.rotating,
         });
         expansion.suppressed = section
             .wildcard
@@ -871,6 +877,7 @@ impl Expansion {
         SubdomainSection {
             wildcard: self.wildcard.as_ref().map(|wildcard| WildcardInfo {
                 addresses: wildcard.addresses.iter().map(ToString::to_string).collect(),
+                rotating: wildcard.rotating,
                 suppressed_candidates: self.suppressed,
             }),
             records: self.records.values().cloned().collect(),
@@ -1096,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_uses_addresses_shared_by_every_probe() {
+    fn wildcard_covers_every_address_seen_for_random_names() {
         let wildcard = Wildcard::from_probes(&[
             Some(addresses(&["10.0.0.1", "10.0.0.2"])),
             Some(addresses(&["10.0.0.2", "10.0.0.3"])),
@@ -1105,14 +1112,15 @@ mod tests {
         .unwrap();
         assert_eq!(
             wildcard.addresses,
-            BTreeSet::from(["10.0.0.2".parse().unwrap()])
+            BTreeSet::from(["10.0.0.1", "10.0.0.2", "10.0.0.3"].map(|text| text.parse().unwrap()))
         );
+        assert!(!wildcard.rotating);
         let same = Resolution {
             addresses: addresses(&["10.0.0.2"]),
             cname_chain: Vec::new(),
         };
         let partly = Resolution {
-            addresses: addresses(&["10.0.0.2", "10.0.0.1"]),
+            addresses: addresses(&["10.0.0.2", "10.0.0.8"]),
             cname_chain: Vec::new(),
         };
         let same_alias_other_address = Resolution {
@@ -1130,15 +1138,20 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_needs_every_probe_to_resolve_to_a_shared_address() {
+    fn a_wildcard_without_a_stable_address_covers_every_guess() {
         assert!(Wildcard::from_probes(&[Some(addresses(&["10.0.0.1"])), None]).is_none());
-        assert!(
-            Wildcard::from_probes(&[
-                Some(addresses(&["10.0.0.1"])),
-                Some(addresses(&["10.0.0.2"]))
-            ])
-            .is_none()
-        );
+        let wildcard = Wildcard::from_probes(&[
+            Some(addresses(&["10.0.0.1"])),
+            Some(addresses(&["10.0.0.2"])),
+        ])
+        .unwrap();
+        assert!(wildcard.rotating);
+        let resolution = |list: &[&str]| Resolution {
+            addresses: addresses(list),
+            cname_chain: Vec::new(),
+        };
+        assert!(wildcard.matches(&resolution(&["10.0.0.9"])));
+        assert!(!wildcard.matches(&resolution(&[])));
         assert!(Wildcard::from_probes(&[Some(Vec::new())]).is_none());
         assert!(Wildcard::from_probes(&[]).is_none());
     }

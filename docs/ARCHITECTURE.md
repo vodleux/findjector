@@ -16,7 +16,7 @@ target ─► scope ─► subdomains ─────────► live probe 
                                                                    takeover checks (all records)
 ```
 
-Discovery is iterative. After the first round of hosts is scanned, every in-scope host name those hosts referenced (links to other subdomains, absolute URLs in JavaScript, host names inside page text and headers such as CSP and CORS, redirect hops, TLS certificate names) is resolved, followed through its CNAME chain, permuted, probed and scanned. Rounds stop when no new names appear or the configured number of rounds is reached; `--max-hosts` caps the total.
+Discovery is iterative. After the first round of hosts is scanned, every in-scope host name those hosts referenced (links to other subdomains, absolute URLs in JavaScript, host names inside page text and headers such as CSP and CORS, redirect hops, TLS certificate names) is resolved, followed through its CNAME chain, permuted, probed and scanned. Rounds stop when no new names appear or the configured number of rounds is reached; `--max-hosts` caps the total, with the target and its `www` name first. Without subdomain discovery, one further round scans the in-scope host the target redirects to.
 
 Each host job owns its fingerprint collector, so hosts run in parallel without shared mutable state. Finished hosts are written to the checkpoint file when `--resume` is used. The checkpoint is marked complete only after every report has been written. The first Ctrl-C stops new work and writes a partial report; a second Ctrl-C exits immediately.
 
@@ -45,6 +45,7 @@ Each host job owns its fingerprint collector, so hosts run in parallel without s
 | `exposure` | Content-verified exposure checks |
 | `takeover` | Dangling CNAME and unclaimed-resource detection |
 | `intel` | Cache, update, version comparison, CPE parsing, NVD matching, OSV advisories and CVSS 3.x scoring, WPVulnerability records, KEV, EPSS, Exploit-DB, end-of-life |
+| `recheck` | Matching an earlier report against current data without contacting the target |
 | `report` | Model (schema 3), JSON, Markdown, HTML, SARIF, CSV, diff, terminal tables |
 | `output`, `terminal` | Live status line and stage log on standard error, width-aware Unicode tables, colour handling |
 | `state` | Checkpoints for `--resume` |
@@ -60,13 +61,13 @@ Responses with 429 or 503 are never used as a baseline. A throttled fetch is ret
 
 `/robots.txt` and `/sitemap.xml` are requested on every origin but only kept when their content is a real robots file or sitemap. Fingerprint body rules ignore text that merely echoes the requested path, and URL rules only run on responses the engine has confirmed as real content.
 
-Traps are cut off by path length, repeating segments, numeric sibling limits and query-shape limits. Budgets cap requests, time, directories and URLs per host.
+Traps are cut off by path length, repeating segments, numeric sibling limits and query-shape limits, and the memory spent on tracking them is bounded. Budgets cap requests, time, directories and URLs per host.
 
 ## Fingerprinting
 
 Rules come from TOML files embedded in the binary (`crates/findjector/rules`) and from optional external files. Each rule names a product, a signal kind and a linear-time regular expression with an optional version group. Header rules are indexed by header name. Body, script, URL, cookie, meta and JavaScript rules are prefiltered with a `RegexSet`, so each response is scanned once per kind.
 
-Versions from all signals are reconciled. A shorter version that is a prefix of a longer one supports it. Incompatible versions mark the result as conflicting. Confidence depends on exactness, on the number of independent signal sources and on distribution markers.
+Versions from all signals are reconciled. A shorter version that is a prefix of a longer one supports it. Incompatible versions mark the result as conflicting, except for JavaScript libraries: a page can load several copies, so each version becomes its own entry. Confidence depends on exactness, on the number of independent signal sources and on distribution markers.
 
 ## Intel
 
@@ -88,7 +89,7 @@ NVD is queried with `virtualMatchString=cpe:2.3:a:<vendor>:<product>`. Matching 
 
 OSV is queried with `POST /v1/query` for the whole package (all pages), on the intel client only; the client used for targets refuses to send anything but `GET`. An advisory matches when the package's affected entry for the same ecosystem lists the exact version or a `SEMVER`/`ECOSYSTEM` range contains it (`introduced`, `fixed` and `last_affected` events, several branches per range). A range with an event that cannot be parsed is ignored rather than guessed. Advisories already reported through NVD under the same CVE are not repeated, and CVSS 3.x vectors are scored with the specification's formula.
 
-WPVulnerability is queried with `GET /plugin/<slug>/` or `GET /theme/<slug>/`, only during online scans and only for extensions found with a version, so `findjector update` never contacts it. The slug of every such extension is sent to that service; use `--offline` or a mirror when the name of a private plugin must not leave your network. A response is stored only when it names the requested slug. The service answers unknown slugs with an empty record; Findjector treats those as not checked. A record matches when the version satisfies all of its bounds, and records without a usable bound are counted in the assessment instead of matched. Records without a CVE that share the same range are merged into one finding.
+WPVulnerability is queried with `GET /plugin/<slug>/` or `GET /theme/<slug>/`, only during online scans and only for extensions found with a version, so `findjector update` never contacts it. The slug of every such extension is sent to that service; use `--offline` or a mirror when the name of a private plugin must not leave your network. A response is stored only when it names the requested slug. The service answers unknown slugs with an empty record; Findjector treats those as not checked. A record matches when the version satisfies all of its bounds, and records without a usable bound are counted in the assessment instead of matched. Records without a CVE that share the same range are merged into one finding. Most records name only the fixed version. When the title of an advisory gives a first affected version and the detected one is older, the finding stays and carries a caveat.
 
 A plugin version comes from the `Stable tag` in its readme, or from the newest changelog entry when that is newer or the tag is missing. A theme version comes from the header of `style.css`.
 

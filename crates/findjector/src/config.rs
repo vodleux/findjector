@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use url::Url;
 
-use crate::cli::{Profile, ScanArgs, UpdateArgs};
+use crate::cli::{OutputArgs, Profile, ScanArgs};
 use crate::fsio;
 use crate::messages;
 
@@ -376,6 +376,24 @@ pub struct ReportOutputs {
 }
 
 impl ReportOutputs {
+    pub fn from_args(args: &OutputArgs, stem: &str) -> Result<Self, ConfigError> {
+        let mut outputs = Self {
+            json: args.json.clone(),
+            markdown: args.markdown.clone(),
+            html: args.html.clone(),
+            sarif: args.sarif.clone(),
+            csv: args.csv.clone(),
+        };
+        if let Some(directory) = &args.output_dir {
+            fsio::ensure_dir(directory).map_err(|error| ConfigError::InvalidValue {
+                field: "--output-dir",
+                detail: error.to_string(),
+            })?;
+            outputs.fill_from_directory(directory, stem);
+        }
+        Ok(outputs)
+    }
+
     pub fn fill_from_directory(&mut self, directory: &Path, stem: &str) {
         let path = |extension: &str| directory.join(format!("{stem}.{extension}"));
         self.json.get_or_insert_with(|| path("json"));
@@ -634,24 +652,12 @@ impl Settings {
         if let Some(parallel) = args.parallel_hosts {
             self.parallel_hosts = bounded("--parallel-hosts", parallel, 1, MAX_PARALLEL_HOSTS)?;
         }
-        let mut outputs = ReportOutputs {
-            json: args.json.clone(),
-            markdown: args.markdown.clone(),
-            html: args.html.clone(),
-            sarif: args.sarif.clone(),
-            csv: args.csv.clone(),
-        };
-        if let Some(directory) = &args.output_dir {
-            fsio::ensure_private_dir(directory).map_err(|error| ConfigError::InvalidValue {
-                field: "--output-dir",
-                detail: error.to_string(),
-            })?;
-            let stem = format!(
-                "findjector-{}",
-                crate::sanitize::safe_file_component(args.target.as_deref().unwrap_or_default())
-            );
-            outputs.fill_from_directory(directory, &stem);
-        }
+        self.content.max_urls = self.content.max_urls.max(self.content.max_requests);
+        let stem = format!(
+            "findjector-{}",
+            crate::sanitize::safe_file_component(args.target.as_deref().unwrap_or_default())
+        );
+        let outputs = ReportOutputs::from_args(&args.output, &stem)?;
         Ok(ScanPlan {
             skip_subdomains: args.no_subdomains,
             skip_passive: args.no_passive,
@@ -669,8 +675,8 @@ impl Settings {
         })
     }
 
-    pub fn apply_update_args(&mut self, args: &UpdateArgs) -> Result<(), ConfigError> {
-        if let Some(resolver) = &args.resolver {
+    pub fn apply_resolver(&mut self, resolver: Option<&str>) -> Result<(), ConfigError> {
+        if let Some(resolver) = resolver {
             self.resolver = Some(parse_resolver(resolver)?);
         }
         Ok(())

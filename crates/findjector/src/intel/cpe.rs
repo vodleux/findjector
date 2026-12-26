@@ -2,6 +2,8 @@ const MAX_CPE_BYTES: usize = 512;
 const PREFIX: &str = "cpe:2.3:";
 const MIN_FIELDS: usize = 4;
 const MAX_FIELDS: usize = 11;
+const EDITION_FIELD: usize = 5;
+const LANGUAGE_FIELD: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Field {
@@ -34,6 +36,18 @@ pub struct Cpe {
     pub product: String,
     pub version: Field,
     pub update: Field,
+    pub build: Option<String>,
+}
+
+fn build_of(fields: &[String]) -> Option<String> {
+    let parts: Vec<String> = fields
+        .iter()
+        .enumerate()
+        .skip(EDITION_FIELD)
+        .filter(|(index, _)| *index != LANGUAGE_FIELD)
+        .filter_map(|(_, raw)| Field::from_raw(raw).value().map(str::to_owned))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 fn split_fields(body: &str) -> Vec<String> {
@@ -111,6 +125,7 @@ pub fn parse(text: &str) -> Option<Cpe> {
         product,
         version,
         update,
+        build: build_of(&fields),
     })
 }
 
@@ -130,6 +145,23 @@ pub fn format_name(vendor: &str, product: &str, version: Option<&str>) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_are_read_from_edition_and_target_fields() {
+        let build = |text: &str| parse(text).unwrap().build;
+        assert_eq!(build("cpe:2.3:a:php:php:8.1.0:rc1:*:*:*:*:*:*"), None);
+        assert_eq!(build("cpe:2.3:a:php:php:8.1.0:-:-:-:-:-:-:-"), None);
+        assert_eq!(build("cpe:2.3:a:php:php:8.1.0:*:*:de:*:*:*:*"), None);
+        assert_eq!(build("cpe:2.3:a:php:php:8.1.0"), None);
+        assert_eq!(
+            build("cpe:2.3:a:apache:http_server:2.0.58:*:win32:*:*:*:*:*").as_deref(),
+            Some("win32")
+        );
+        assert_eq!(
+            build("cpe:2.3:a:jenkins:jenkins:*:*:*:*:LTS:node\\.js:x64:*").as_deref(),
+            Some("lts node.js x64")
+        );
+    }
 
     #[test]
     fn full_name_is_split_into_fields() {

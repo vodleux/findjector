@@ -91,46 +91,65 @@ struct Target<'a> {
 enum State {
     True,
     False,
-    Unknown(Vec<String>),
+    Unknown(Conditions),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Conditions {
+    items: Vec<String>,
+    detected_product: bool,
 }
 
 impl State {
+    fn other_product(condition: String) -> Self {
+        Self::Unknown(Conditions {
+            items: vec![condition],
+            detected_product: false,
+        })
+    }
+
     fn negate(self) -> Self {
         match self {
             Self::True => Self::False,
             Self::False => Self::True,
-            Self::Unknown(conditions) => Self::Unknown(
-                conditions
+            Self::Unknown(conditions) => Self::Unknown(Conditions {
+                items: conditions
+                    .items
                     .iter()
                     .map(|condition| messages::negated_condition(condition))
                     .collect(),
-            ),
+                ..conditions
+            }),
         }
     }
 
     fn combine(states: Vec<Self>, conjunctive: bool) -> Self {
-        let mut unknown: Vec<String> = Vec::new();
-        let mut saw_unknown = false;
+        let mut unknown: Vec<Conditions> = Vec::new();
         for state in states {
             match (state, conjunctive) {
                 (Self::False, true) => return Self::False,
                 (Self::True, false) => return Self::True,
-                (Self::Unknown(conditions), _) => {
-                    saw_unknown = true;
-                    for condition in conditions {
-                        if !unknown.contains(&condition) {
-                            unknown.push(condition);
-                        }
-                    }
-                }
+                (Self::Unknown(conditions), _) => unknown.push(conditions),
                 (Self::True | Self::False, _) => {}
             }
         }
-        match (saw_unknown, conjunctive) {
-            (true, _) => Self::Unknown(unknown),
-            (false, true) => Self::True,
-            (false, false) => Self::False,
+        if unknown.is_empty() {
+            return if conjunctive { Self::True } else { Self::False };
         }
+        let detected_product = unknown.iter().any(|entry| entry.detected_product);
+        if detected_product && !conjunctive {
+            unknown.retain(|entry| entry.detected_product);
+        }
+        let mut items: Vec<String> = Vec::new();
+        for item in unknown.into_iter().flat_map(|entry| entry.items) {
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        Self::Unknown(Conditions {
+            items,
+            detected_product,
+        })
     }
 }
 
@@ -178,13 +197,18 @@ fn is_target_product(parsed: &cpe::Cpe, target: &Target<'_>) -> bool {
 
 fn leaf_state(item: &NvdCpeMatch, target: &Target<'_>) -> State {
     let Some(parsed) = cpe::parse(&item.criteria) else {
-        return State::Unknown(vec![item.criteria.clone()]);
+        return State::other_product(item.criteria.clone());
     };
     if !is_target_product(&parsed, target) {
-        return State::Unknown(vec![item.criteria.clone()]);
+        return State::other_product(item.criteria.clone());
     }
     if version_match(&parsed, item, target).is_some() {
-        return State::True;
+        return parsed.build.map_or(State::True, |build| {
+            State::Unknown(Conditions {
+                items: vec![messages::condition_build(&build)],
+                detected_product: true,
+            })
+        });
     }
     let any_version = matches!(parsed.version, Field::Any)
         && Bounds::parse(item, target.scheme).is_some_and(|bounds| bounds.is_unbounded());
@@ -215,13 +239,16 @@ fn vulnerable_hit(
         .filter(|node| !node.negate)
         .flat_map(|node| node.cpe_match.iter())
         .filter(|item| item.vulnerable)
-        .find_map(|item| {
+        .filter_map(|item| {
             let parsed = cpe::parse(&item.criteria)?;
             if !is_target_product(&parsed, target) {
                 return None;
             }
-            version_match(&parsed, item, target).map(|range| (item.criteria.clone(), range))
+            let range = version_match(&parsed, item, target)?;
+            Some((parsed.build.is_some(), item.criteria.clone(), range))
         })
+        .min_by_key(|(specific, _, _)| *specific)
+        .map(|(_, criteria, range)| (criteria, range))
 }
 
 fn limit_conditions(mut conditions: Vec<String>) -> Vec<String> {
@@ -246,7 +273,7 @@ fn configuration_matches(
     let conditions = match State::combine(states, is_conjunctive(configuration.operator.as_deref()))
     {
         State::True => Vec::new(),
-        State::Unknown(conditions) => limit_conditions(conditions),
+        State::Unknown(conditions) => limit_conditions(conditions.items),
         State::False => return None,
     };
     Some(MatchDetail {
@@ -502,5 +529,38 @@ mod tests {
             r#"[{"operator":"AND","nodes":[{"cpeMatch":[{"vulnerable":true,"criteria":"cpe:2.3:a:php:php:*:*:*:*:*:*:*:*","versionEndExcluding":"8"}]},{"cpeMatch":[{"vulnerable":false,"criteria":"cpe:2.3:a:php:php:-:*:*:*:*:*:*:*"}]}]}]"#,
         );
         assert!(detail(&exact_platform, "7.4.3").is_none());
+    }
+
+    #[test]
+    fn entries_for_one_build_of_the_product_become_conditions() {
+        let entry = cve(
+            r#"[{"nodes":[{"cpeMatch":[{"vulnerable":true,"criteria":"cpe:2.3:a:php:php:7.4.3:*:windows:*:*:*:*:*"},{"vulnerable":true,"criteria":"cpe:2.3:a:other:thing:1:*:*:*:*:*:*:*"},{"vulnerable":true,"criteria":"cpe:2.3:a:php:php:7.4.4:*:*:*:*:*:*:*"},{"vulnerable":true,"criteria":"cpe:2.3:a:php:php:7.4.4:*:windows:*:*:*:*:*"}]}]}]"#,
+        );
+        let windows = detail(&entry, "7.4.3").unwrap();
+        assert_eq!(windows.conditions, ["the windows build"]);
+        assert!(windows.criteria.contains("windows"));
+        assert!(detail(&entry, "7.4.5").is_none());
+    }
+
+    #[test]
+    fn entries_for_every_build_win_over_a_single_build() {
+        let entry = cve(
+            r#"[{"nodes":[{"cpeMatch":[{"vulnerable":true,"criteria":"cpe:2.3:a:php:php:*:*:*:*:lts:*:*:*","versionEndExcluding":"8"},{"vulnerable":true,"criteria":"cpe:2.3:a:php:php:*:*:*:*:-:*:*:*","versionEndExcluding":"9"}]}]}]"#,
+        );
+        let found = detail(&entry, "7.4.3").unwrap();
+        assert!(found.conditions.is_empty());
+        assert_eq!(found.criteria, "cpe:2.3:a:php:php:*:*:*:*:-:*:*:*");
+        assert_eq!(found.range, "affected range < 9");
+    }
+
+    #[test]
+    fn a_build_condition_is_joined_with_required_products() {
+        let entry = cve(
+            r#"[{"operator":"AND","nodes":[{"cpeMatch":[{"vulnerable":true,"criteria":"cpe:2.3:a:php:php:7.4.3:*:*:*:*:*:x64:*"}]},{"cpeMatch":[{"vulnerable":false,"criteria":"cpe:2.3:o:other:os:-:*:*:*:*:*:*:*"}]}]}]"#,
+        );
+        assert_eq!(
+            detail(&entry, "7.4.3").unwrap().conditions,
+            ["the x64 build", "cpe:2.3:o:other:os:-:*:*:*:*:*:*:*"]
+        );
     }
 }

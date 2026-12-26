@@ -124,7 +124,7 @@ pub fn render(report: &ScanReport) -> String {
     let _ = write!(out, "<pre>{}</pre>", escape(BANNER.trim_end()));
     let _ = write!(
         out,
-        "<pre><span class=\"d\">{}</span>  {}\n\n<span class=\"medium\">!</span> {}\n<span class=\"d\">›</span> <b>{}</b>  <span class=\"d\">{} → {} · {} · {} {}</span></pre><div class=\"gap\"></div>",
+        "<pre><span class=\"d\">{}</span>  {}\n\n<span class=\"medium\">!</span> {}\n<span class=\"d\">›</span> <b>{}</b>  <span class=\"d\">{} → {} · {}{} · {} {}</span></pre><div class=\"gap\"></div>",
         escape(messages::PRODUCT_TAGLINE),
         escape(messages::PRODUCT_URL),
         escape(&wrap(messages::REPORT_DISCLAIMER, PAGE_WIDTH.saturating_sub(2)).join("\n  ")),
@@ -132,6 +132,12 @@ pub fn render(report: &ScanReport) -> String {
         escape(&report.started_at),
         escape(&report.finished_at),
         messages::report_duration_seconds(report.duration_seconds),
+        report
+            .rechecked_at
+            .as_deref()
+            .map_or_else(String::new, |time| escape(&messages::report_rechecked(
+                time
+            ))),
         escape(&report.tool.name),
         escape(&report.tool.version)
     );

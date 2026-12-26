@@ -45,6 +45,7 @@ pub struct ReportDiff {
     pub technologies: Change,
     pub version_changes: Vec<VersionChange>,
     pub cves: Change,
+    pub newly_exploited: Vec<String>,
     pub exposures: Change,
     pub posture: Change,
     pub takeovers: Change,
@@ -53,6 +54,7 @@ pub struct ReportDiff {
 impl ReportDiff {
     pub fn adds_findings(&self) -> bool {
         !self.cves.added.is_empty()
+            || !self.newly_exploited.is_empty()
             || !self.exposures.added.is_empty()
             || !self.posture.added.is_empty()
             || !self.takeovers.added.is_empty()
@@ -65,6 +67,7 @@ impl ReportDiff {
             && self.technologies.is_empty()
             && self.version_changes.is_empty()
             && self.cves.is_empty()
+            && self.newly_exploited.is_empty()
             && self.exposures.is_empty()
             && self.posture.is_empty()
             && self.takeovers.is_empty()
@@ -76,8 +79,9 @@ struct Facts {
     hosts: BTreeSet<String>,
     content: BTreeSet<String>,
     technologies: BTreeSet<String>,
-    versions: BTreeMap<(String, String), String>,
+    versions: BTreeMap<(String, String), BTreeSet<String>>,
     cves: BTreeSet<String>,
+    exploited: BTreeSet<String>,
     exposures: BTreeSet<String>,
     posture: BTreeSet<String>,
     takeovers: BTreeSet<String>,
@@ -97,6 +101,7 @@ fn facts(report: &ScanReport) -> Facts {
         technologies: BTreeSet::new(),
         versions: BTreeMap::new(),
         cves: BTreeSet::new(),
+        exploited: BTreeSet::new(),
         exposures: BTreeSet::new(),
         posture: BTreeSet::new(),
         takeovers: report
@@ -125,17 +130,18 @@ fn facts(report: &ScanReport) -> Facts {
                 .technologies
                 .insert(format!("{origin} {}", technology.name));
             if let Some(version) = &technology.version {
-                facts.versions.insert(
-                    (origin.clone(), technology.name.clone()),
-                    version.as_str().to_owned(),
-                );
+                facts
+                    .versions
+                    .entry((origin.clone(), technology.name.clone()))
+                    .or_default()
+                    .insert(version.as_str().to_owned());
             }
             for finding in &technology.findings {
-                facts.cves.insert(format!(
-                    "{origin} {} {}",
-                    technology.name,
-                    finding.cve.as_str()
-                ));
+                let entry = format!("{origin} {} {}", technology.name, finding.cve.as_str());
+                if finding.known_exploited.is_some() {
+                    facts.exploited.insert(entry.clone());
+                }
+                facts.cves.insert(entry);
             }
         }
         for exposure in &host.exposures {
@@ -152,6 +158,14 @@ fn facts(report: &ScanReport) -> Facts {
     facts
 }
 
+fn joined(versions: &BTreeSet<String>) -> String {
+    versions
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub fn compare(before: &ScanReport, after: &ScanReport) -> ReportDiff {
     let old = facts(before);
     let new = facts(after);
@@ -163,8 +177,8 @@ pub fn compare(before: &ScanReport, after: &ScanReport) -> ReportDiff {
             (previous != version).then(|| VersionChange {
                 host: key.0.clone(),
                 product: key.1.clone(),
-                before: previous.clone(),
-                after: version.clone(),
+                before: joined(previous),
+                after: joined(version),
             })
         })
         .collect();
@@ -177,6 +191,12 @@ pub fn compare(before: &ScanReport, after: &ScanReport) -> ReportDiff {
         technologies: Change::between(&old.technologies, &new.technologies),
         version_changes,
         cves: Change::between(&old.cves, &new.cves),
+        newly_exploited: new
+            .exploited
+            .difference(&old.exploited)
+            .filter(|entry| old.cves.contains(*entry))
+            .cloned()
+            .collect(),
         exposures: Change::between(&old.exposures, &new.exposures),
         posture: Change::between(&old.posture, &new.posture),
         takeovers: Change::between(&old.takeovers, &new.takeovers),
@@ -212,6 +232,12 @@ pub fn render_markdown(diff: &ReportDiff) -> String {
     section(&mut out, messages::REPORT_SUBDOMAINS, &diff.subdomains);
     section(&mut out, messages::REPORT_LIVE_HOSTS, &diff.live_hosts);
     section(&mut out, messages::REPORT_CVE_FINDINGS, &diff.cves);
+    if !diff.newly_exploited.is_empty() {
+        let _ = write!(out, "\n## {}\n\n", messages::REPORT_NEWLY_EXPLOITED);
+        for entry in &diff.newly_exploited {
+            let _ = writeln!(out, "- {}", md(entry));
+        }
+    }
     section(&mut out, messages::REPORT_EXPOSURES, &diff.exposures);
     section(&mut out, messages::REPORT_POSTURE, &diff.posture);
     section(
@@ -241,6 +267,7 @@ pub fn render_markdown(diff: &ReportDiff) -> String {
 mod tests {
     use super::*;
     use crate::report::fixtures;
+    use crate::report::model::Technology;
     use crate::sanitize::SafeText;
 
     #[test]
@@ -265,5 +292,41 @@ mod tests {
         assert!(compare(&after, &before).adds_findings());
         let text = render_markdown(&diff);
         assert!(text.contains("7.4.3 → 8.3.10"));
+    }
+
+    #[test]
+    fn cves_added_to_kev_are_reported_once() {
+        let mut before = fixtures::report();
+        let finding = &mut before.hosts[0].technologies[0].findings[0];
+        let known = finding.known_exploited.take();
+        let mut after = before.clone();
+        after.hosts[0].technologies[0].findings[0].known_exploited = known;
+        let changes = compare(&before, &after);
+        assert_eq!(changes.newly_exploited.len(), 1);
+        assert!(changes.cves.is_empty());
+        assert!(changes.adds_findings());
+        assert!(render_markdown(&changes).contains(messages::REPORT_NEWLY_EXPLOITED));
+        assert!(compare(&after, &before).is_empty());
+        before.hosts[0].technologies[0].findings.clear();
+        let changes = compare(&before, &after);
+        assert_eq!(changes.cves.added.len(), 1);
+        assert!(changes.newly_exploited.is_empty());
+    }
+
+    #[test]
+    fn every_copy_of_a_product_is_compared() {
+        let mut before = fixtures::report();
+        let copy = before.hosts[0].technologies[0].clone();
+        before.hosts[0].technologies.push(Technology {
+            version: Some(SafeText::from_trusted("8.2.1")),
+            ..copy
+        });
+        assert!(compare(&before, &before).is_empty());
+        let mut after = before.clone();
+        after.hosts[0].technologies.remove(0);
+        let changes = compare(&before, &after);
+        assert_eq!(changes.version_changes.len(), 1);
+        assert_eq!(changes.version_changes[0].before, "7.4.3, 8.2.1");
+        assert_eq!(changes.version_changes[0].after, "8.2.1");
     }
 }

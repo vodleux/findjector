@@ -13,6 +13,7 @@ use crate::sanitize::SafeText;
 const META_FILE: &str = "meta.json";
 const READ_LIMIT: u64 = 200 * 1024 * 1024;
 const REFRESH_AFTER_SECONDS: u64 = 20 * 60 * 60;
+const CLOCK_SKEW_SECONDS: u64 = 60 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceMeta {
@@ -30,9 +31,20 @@ pub struct CacheStore {
     meta: CacheMeta,
 }
 
+fn is_shared_dir(root: &Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    fsio::is_sticky_dir(root) || (!root.join(META_FILE).is_file() && entries.next().is_some())
+}
+
 impl CacheStore {
     pub fn open(root: PathBuf) -> io::Result<Self> {
-        fsio::ensure_private_dir(&root)?;
+        if is_shared_dir(&root) {
+            fsio::ensure_dir(&root)?;
+        } else {
+            fsio::ensure_private_dir(&root)?;
+        }
         let meta_path = root.join(META_FILE);
         let meta = if meta_path.is_file() {
             let bytes = fsio::read_bounded(&meta_path, 1_048_576)?;
@@ -173,7 +185,8 @@ pub const WPVULNERABILITY: &str = "wpvulnerability";
 const PER_FILE_SOURCES: [&str; 4] = ["nvd", "eol", "osv", WPVULNERABILITY];
 
 fn is_recent(now: u64, fetched_at: u64) -> bool {
-    now.saturating_sub(fetched_at) < REFRESH_AFTER_SECONDS
+    fetched_at <= now.saturating_add(CLOCK_SKEW_SECONDS)
+        && now.saturating_sub(fetched_at) < REFRESH_AFTER_SECONDS
 }
 
 fn modified_seconds(path: &Path) -> Option<u64> {
@@ -240,6 +253,59 @@ pub fn stale_threshold(source: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_cache_directory_is_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "findjector-shared-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        fsio::ensure_private_dir(&base).unwrap();
+        let prepare = |name: &str, mode: u32, file: Option<&str>| {
+            let path = base.join(name);
+            std::fs::create_dir(&path).unwrap();
+            if let Some(file) = file {
+                std::fs::write(path.join(file), b"{}").unwrap();
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let mode_after_open = |path: &Path| {
+            CacheStore::open(path.to_path_buf()).unwrap();
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+        };
+        let sticky = prepare("sticky", 0o1777, None);
+        assert_eq!(mode_after_open(&sticky), 0o1777);
+        let documents = prepare("documents", 0o755, Some("notes.txt"));
+        assert_eq!(mode_after_open(&documents), 0o755);
+        let store = CacheStore::open(documents.clone()).unwrap();
+        store.write_file("nvd", "a.json", b"{}").unwrap();
+        assert_eq!(
+            std::fs::metadata(documents.join("nvd"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let empty = prepare("empty", 0o755, None);
+        assert_eq!(mode_after_open(&empty), 0o700);
+        let cache = prepare("cache", 0o755, Some(META_FILE));
+        assert_eq!(mode_after_open(&cache), 0o700);
+        assert_eq!(mode_after_open(&base.join("new")), 0o700);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_date_in_the_future_does_not_count_as_recent() {
+        assert!(is_recent(1_000_000, 1_000_000));
+        assert!(is_recent(1_000_000, 1_003_600));
+        assert!(!is_recent(1_000_000, 1_003_601));
+        assert!(!is_recent(1_000_000, 1_000_000 - REFRESH_AFTER_SECONDS));
+    }
 
     #[test]
     fn cache_file_names_cannot_escape_the_directory() {

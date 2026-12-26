@@ -28,9 +28,9 @@ It is a single self-contained binary written in Rust, statically linked on Linux
 Every release ships static Linux binaries (x86_64 and aarch64, musl) and macOS binaries (Intel and Apple silicon) with SHA-256 checksums, a CycloneDX SBOM and Sigstore build provenance. Verify a download before running it:
 
 ```sh
-gh attestation verify findjector-v0.2.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify findjector-v0.3.0-x86_64-unknown-linux-musl.tar.gz \
   --repo vodleux/findjector \
-  --source-ref refs/tags/v0.2.0 \
+  --source-ref refs/tags/v0.3.0 \
   --signer-workflow vodleux/findjector/.github/workflows/release.yml
 ```
 
@@ -72,6 +72,7 @@ findjector scan [OPTIONS] <TARGET>
 findjector scan [OPTIONS] --targets-file <FILE>
 findjector update [--force] [--source NAME]... [--cpe VENDOR:PRODUCT]...
 findjector diff <BEFORE.json> <AFTER.json> [--json] [--fail-on-new]
+findjector recheck <REPORT.json> [--fail-on-new] [-o DIR]
 findjector rules list [--rules PATH]...
 findjector rules check <PATH>...
 ```
@@ -88,7 +89,7 @@ Common scan options:
 | `--json`, `--markdown`, `--html`, `--sarif`, `--csv FILE` | Write a single format |
 | `-w, --wordlist FILE` | Content wordlist (an embedded list is used by default) |
 | `--subdomain-wordlist FILE` | Subdomain wordlist |
-| `--no-subdomains`, `--no-passive`, `--no-content` | Skip discovery stages |
+| `--no-subdomains`, `--no-passive`, `--no-content` | Skip discovery stages (with `--no-subdomains`, an in-scope host the target redirects to is still scanned) |
 | `--no-exposure`, `--no-takeover` | Skip exposure or takeover checks |
 | `--rules PATH` | Load extra fingerprint rules (file or directory, repeatable) |
 | `--resume FILE` | Checkpoint the scan and resume it after an interruption |
@@ -106,18 +107,23 @@ Examples:
 findjector scan https://staging.example.com:8443 --no-subdomains --html report.html
 findjector scan example.com --rate 25 --concurrency 8 --resume scan.state -o out/
 findjector diff out/last-week.json out/today.json --fail-on-new
+findjector recheck out/last-week.json --fail-on-new
 findjector scan -T targets.txt --profile quick --fail-on high -o out/
 findjector update --cpe php:php --cpe f5:nginx
 ```
 
-Exit codes: `0` success, `1` error, `2` usage error, `3` findings at or above `--fail-on` (or new findings with `diff --fail-on-new`), `130` interrupted. After the first Ctrl-C a partial report is still written; a second Ctrl-C exits immediately without one.
+### Checking an old report again
+
+New CVEs are published every day for software that has not changed. `findjector recheck report.json` takes the versions from an earlier JSON report, matches them against current data and shows what is different: new CVEs, CVEs that CISA has added to its exploited list, CVEs that no longer match and products that reached end of life. The target receives no request, so it is quick and can run daily between full scans. It cannot see software that was updated after the scan.
+
+Exit codes: `0` success, `1` error, `2` usage error, `3` findings at or above `--fail-on` (or new findings with `--fail-on-new`), `130` interrupted. After the first Ctrl-C a partial report is still written; a second Ctrl-C exits immediately without one.
 
 ## What a scan does
 
 1. **Subdomains.** Certificate transparency (crt.sh and CertSpotter), the Wayback Machine, DNS records of the apex (NS, MX, SOA, SPF and DMARC targets, common SRV services) and CNAME chains, followed by wordlist brute force, permutations of confirmed names and brute force under confirmed sub-zones. Wildcards are detected per zone, and guesses that only match a wildcard are dropped.
 2. **Live origins.** HTTPS and HTTP probes with redirect tracking inside scope.
-3. **Content.** Crawl (including commented-out links and `Link`, `Content-Location` and `Refresh` headers), `robots.txt`, sitemaps, archived URLs, JavaScript endpoint extraction and wordlist brute force, with per-directory soft-404 calibration, drift recalibration and trap limits.
-4. **Fingerprinting.** Headers, cookies, meta generators, script URLs, page bodies, JavaScript banners and targeted version probes, plus WordPress plugin and theme enumeration. Web servers, languages and modules in the same banner (for example Apache, PHP, OpenSSL, mod_perl, Perl, mod_wsgi and Python) are reported separately.
+3. **Content.** Crawl (including commented-out links and `Link`, `Content-Location` and `Refresh` headers), `robots.txt`, sitemaps, archived URLs, JavaScript endpoint extraction and wordlist brute force, with per-directory soft-404 calibration, drift recalibration and trap limits. A path in the target is the starting point.
+4. **Fingerprinting.** Headers, cookies, meta generators, script URLs, page bodies, JavaScript banners and targeted version probes, plus WordPress plugin and theme enumeration (up to 100 per host). Several versions of the same JavaScript library on one site are reported separately. Web servers, languages and modules in the same banner (for example Apache, PHP, OpenSSL, mod_perl, Perl, mod_wsgi and Python) are reported separately.
 5. **Posture.** HSTS, Content-Security-Policy, framing protection, `nosniff`, CORS, cookie attributes, version disclosure, password forms over plain HTTP, the TLS certificate (names, issuer, expiry) and the favicon hash, all taken from responses the scan already receives plus one favicon request.
 6. **Exposures.** Content-verified checks for leaked repositories, environment files, backups, dumps, keys, diagnostics pages and directory listings.
 7. **More hosts.** Host names referenced by the scanned pages, scripts, headers, redirects and certificates are resolved and scanned in further rounds (three by default).
@@ -130,7 +136,7 @@ Exit codes: `0` success, `1` error, `2` usage error, `3` findings at or above `-
 On a terminal, a scan shows one animated status line per stage (subdomain discovery, probing, host scanning with a progress bar, takeover checks, intel) and ends with tables: an overview, subdomains with address, HTTP status, server and title, technologies with their versions, vulnerabilities, exposures, takeover candidates, security posture, discovered paths and notable paths with the source that found them. The full detail stays in the report files.
 
 - **Confidence.** `high` means the same exact version was seen in at least two independent places. `medium` means one exact signal or a distribution banner. `low` means a partial version, conflicting versions or no version at all. Only `medium` and `high` versions are matched against CVEs.
-- **Potentially affected.** The detected version falls inside a published affected range. Configuration-dependent records list their conditions, and records NVD has not finished analysing are marked.
+- **Potentially affected.** The detected version falls inside a published affected range. Configuration-dependent records list their conditions, including records for a single build such as Windows, and records NVD has not finished analysing are marked.
 - **Exploit references** come from Exploit-DB and are links only. Findjector never downloads or runs them.
 - **Takeover candidates** and **exposures** describe what was observed. Confirm them by hand before you report them.
 

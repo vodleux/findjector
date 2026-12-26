@@ -5,6 +5,7 @@ use url::Url;
 use crate::intel::nvd::is_valid_cve_id;
 use crate::intel::store::finding_priority;
 use crate::messages;
+use crate::recheck::{Changes, FindingKey};
 use crate::terminal::{Cell, Column, Table, Tone};
 
 use super::host_rank;
@@ -49,6 +50,74 @@ pub fn tables(report: &ScanReport, full: bool) -> Vec<Table> {
 
 fn cap(limit: usize, full: bool) -> usize {
     if full { FULL_ROW_LIMIT } else { limit }
+}
+
+fn finding_filter(keys: &BTreeSet<FindingKey>) -> Box<FindingFilter<'_>> {
+    Box::new(|host, technology, finding| keys.contains(&FindingKey::new(host, technology, finding)))
+}
+
+pub fn render_recheck(
+    before: &ScanReport,
+    after: &ScanReport,
+    changes: &Changes,
+    width: usize,
+    colour: bool,
+) -> Vec<String> {
+    let mut lines = vec![
+        String::new(),
+        messages::recheck_caption(
+            after.target.as_str(),
+            &after.started_at,
+            after.summary.potential_cves,
+        ),
+        String::new(),
+    ];
+    if changes.is_empty() {
+        lines.push(messages::RECHECK_NO_CHANGES.to_owned());
+        lines.push(String::new());
+        return lines;
+    }
+    let tables = [
+        vulnerability_table(
+            after,
+            false,
+            messages::VIEW_RECHECK_NEW,
+            &*finding_filter(&changes.added),
+        ),
+        vulnerability_table(
+            after,
+            false,
+            messages::VIEW_RECHECK_EXPLOITED,
+            &*finding_filter(&changes.exploited),
+        ),
+        vulnerability_table(
+            before,
+            false,
+            messages::VIEW_RECHECK_GONE,
+            &*finding_filter(&changes.removed),
+        ),
+        end_of_life_table(&changes.end_of_life),
+    ];
+    for table in tables.iter().flatten() {
+        lines.extend(table.render(width, colour));
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn end_of_life_table(products: &BTreeSet<String>) -> Option<Table> {
+    if products.is_empty() {
+        return None;
+    }
+    let mut table = Table::new(
+        messages::VIEW_RECHECK_END_OF_LIFE,
+        vec![Column::flexible(messages::VIEW_PRODUCT, 12)],
+    );
+    for product in products.iter().take(MAX_TECHNOLOGY_ROWS) {
+        table.push(vec![Cell::plain(product)]);
+    }
+    overflow(&mut table, products.len(), MAX_TECHNOLOGY_ROWS);
+    Some(table)
 }
 
 pub fn render(report: &ScanReport, width: usize, colour: bool) -> Vec<String> {
@@ -569,16 +638,30 @@ fn cvss_cell(finding: &CveFinding) -> Cell {
 }
 
 fn vulnerabilities(report: &ScanReport, full: bool) -> Option<Table> {
+    vulnerability_table(report, full, messages::VIEW_VULNERABILITIES, &|_, _, _| {
+        true
+    })
+}
+
+type FindingFilter<'a> = dyn Fn(&HostReport, &Technology, &CveFinding) -> bool + 'a;
+
+fn vulnerability_table(
+    report: &ScanReport,
+    full: bool,
+    title: &str,
+    keep: &FindingFilter<'_>,
+) -> Option<Table> {
     let domain = target_domain(report);
     let mut rows: BTreeMap<(String, String), (&CveFinding, String, BTreeSet<String>)> =
         BTreeMap::new();
     for host in &report.hosts {
         for technology in &host.technologies {
-            let product = match &technology.version {
-                Some(version) => format!("{} {}", technology.name, version.as_str()),
-                None => technology.name.clone(),
-            };
-            for finding in &technology.findings {
+            let product = technology.release();
+            for finding in technology
+                .findings
+                .iter()
+                .filter(|finding| keep(host, technology, finding))
+            {
                 let entry = rows
                     .entry((finding.cve.as_str().to_owned(), product.clone()))
                     .or_insert_with(|| (finding, product.clone(), BTreeSet::new()));
@@ -594,7 +677,7 @@ fn vulnerabilities(report: &ScanReport, full: bool) -> Option<Table> {
         finding_priority(left, right).then_with(|| left_product.cmp(right_product))
     });
     let mut table = Table::new(
-        messages::VIEW_VULNERABILITIES,
+        title,
         vec![
             Column::fixed(messages::VIEW_CVE),
             Column::flexible(messages::VIEW_PRODUCT, 12).keep(),

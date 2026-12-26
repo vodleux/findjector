@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.3.0 (2026-12-25)
+
+### Added
+- `findjector recheck report.json` matches the versions in an earlier JSON report against current vulnerability data. It sends nothing to the target. It lists CVEs that are new, CVEs added to CISA KEV since the scan, CVEs that no longer match and products that reached end of life, and can write every report format. With `--fail-on-new` it exits with code `3` when a CVE is new or newly listed in KEV.
+- `rechecked_at` in the JSON report.
+- `findjector diff` lists CVEs that were added to CISA KEV between two reports, and `--fail-on-new` counts them.
+
+### Changed
+- When a site loads several versions of the same JavaScript library, each version is reported and matched on its own. Before, they counted as conflicting and none was checked.
+- A path given in the target (`https://example.com/shop/`) is where the crawl starts.
+- With `--no-subdomains`, an in-scope host the target redirects to is scanned as well.
+- The target and its `www` name are scanned first, so `--max-hosts` can no longer leave them out.
+- `--max-requests` also raises the number of URLs kept per host; long wordlists used to stop at 5,000.
+- WordPress plugins and themes are also found when WordPress is installed in a subdirectory, the limit is 100 instead of 30 per host, and the report says when it is reached.
+- When only part of the vulnerability data for a product is cached, the report says so.
+- A WordPress finding carries a caveat when an advisory names a later first affected version than the detected one, because the database often gives only the fixed version.
+- A finding carries a caveat when NVD lists it only for one build of the product, such as Windows or LTS.
+- Scans read the vulnerability data once instead of twice.
+- Updated `rustls`, `tokio` and `psl`.
+
+### Fixed
+- `--output-dir` and the cache directory no longer lose their permissions when they are shared directories such as `/tmp`.
+- IPv6 literal targets were probed with an invalid URL.
+- Wildcard zones that answer with rotating addresses no longer fill the report with guessed names.
+- Gzip bodies cut by the size limit or sent as a partial response are read instead of dropped, which hid some exposed dumps.
+- Reports for long target names no longer overwrite each other.
+- A shortened targets file is reported instead of being silently cut.
+- An overloaded server's longer `Retry-After` is no longer replaced by a shorter one.
+- Intel files dated in the future are downloaded again instead of being treated as fresh.
+
+### Security
+- More cloud metadata addresses are refused (AWS EKS, Azure, Google Cloud, Oracle Cloud and Scaleway), and only globally routable IPv6 addresses count as public.
+- Memory used on sites built to trap crawlers is bounded.
+
 ## 0.2.0 (2026-12-25)
 
 ### Added

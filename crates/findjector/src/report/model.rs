@@ -15,6 +15,12 @@ pub struct ScanReport {
     #[serde(deserialize_with = "crate::sanitize::clean_string")]
     pub finished_at: String,
     pub duration_seconds: u64,
+    #[serde(
+        deserialize_with = "crate::sanitize::clean_option",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rechecked_at: Option<String>,
     pub interrupted: bool,
     pub settings: SettingsSummary,
     pub intel_sources: Vec<IntelSourceStatus>,
@@ -124,6 +130,8 @@ pub struct SubdomainSection {
 pub struct WildcardInfo {
     #[serde(deserialize_with = "crate::sanitize::clean_list", default)]
     pub addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rotating: bool,
     pub suppressed_candidates: usize,
 }
 
@@ -289,6 +297,15 @@ pub struct Technology {
     #[serde(default)]
     pub cves_checked: bool,
     pub findings: Vec<CveFinding>,
+}
+
+impl Technology {
+    pub fn release(&self) -> String {
+        self.version.as_ref().map_or_else(
+            || self.name.clone(),
+            |version| format!("{} {}", self.name, version.as_str()),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

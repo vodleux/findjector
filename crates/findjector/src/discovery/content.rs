@@ -31,6 +31,7 @@ const MAX_IDENTICAL_GUESSES: usize = 3;
 const MAX_RECALIBRATIONS: u8 = 2;
 const ROBOTS_PATH: &str = "/robots.txt";
 const MAX_RETRIES_PER_URL: u8 = 1;
+const TRAP_PATTERNS_PER_URL: usize = 4;
 
 const SITEMAP_PATH: &str = "/sitemap.xml";
 const MAX_REPORTED_ENDPOINTS: usize = 300;
@@ -66,6 +67,7 @@ pub struct ExploreRequest {
     pub concurrency: usize,
     pub words: Arc<Vec<String>>,
     pub wordlist_enabled: bool,
+    pub entry: Option<Url>,
     pub seeds: Vec<Url>,
     pub cancel: Cancel,
 }
@@ -196,6 +198,7 @@ struct Engine {
     speculative: HashSet<String>,
     referenced: BTreeSet<String>,
     host_pattern: Option<Regex>,
+    entry: Option<Url>,
     seeds: Vec<Url>,
 }
 
@@ -284,6 +287,7 @@ impl Engine {
             speculative: HashSet::new(),
             referenced: BTreeSet::new(),
             host_pattern,
+            entry: request.entry,
             seeds: request.seeds,
         }
     }
@@ -432,6 +436,17 @@ impl Engine {
         {
             return true;
         }
+        let limit = self.settings.max_urls.saturating_mul(TRAP_PATTERNS_PER_URL);
+        if [
+            self.revisions.len(),
+            self.numeric_siblings.len(),
+            self.query_shapes.len(),
+        ]
+        .into_iter()
+        .any(|tracked| tracked >= limit)
+        {
+            return true;
+        }
         for (pattern, concrete) in urls::revision_segments(path) {
             let first = self
                 .revisions
@@ -504,12 +519,12 @@ impl Engine {
                 | ContentSource::Comment
                 | ContentSource::Archive
         );
-        if discovered && self.is_trap(&url, &key) {
-            self.stats.trap_rejections = self.stats.trap_rejections.saturating_add(1);
-            return;
-        }
         if self.seen.len() >= self.settings.max_urls {
             self.url_cap_hit = true;
+            return;
+        }
+        if discovered && self.is_trap(&url, &key) {
+            self.stats.trap_rejections = self.stats.trap_rejections.saturating_add(1);
             return;
         }
         if discovered {
@@ -1278,12 +1293,19 @@ pub async fn explore(
     if let Ok(sitemap_url) = root.join(SITEMAP_PATH) {
         engine.offer_speculative(&sitemap_url, ContentSource::Sitemap);
     }
+    let rebase = |url: &Url| {
+        let mut rebased = root.clone();
+        rebased.set_path(url.path());
+        rebased.set_query(url.query());
+        rebased
+    };
+    if let Some(entry) = engine.entry.take().map(|url| rebase(&url)) {
+        engine.observe_structure(&entry);
+        engine.offer(&entry, ContentSource::Seed);
+    }
     for seed in std::mem::take(&mut engine.seeds) {
         if seed.host_str() == root.host_str() {
-            let mut rebased = root.clone();
-            rebased.set_path(seed.path());
-            rebased.set_query(seed.query());
-            engine.offer(&rebased, ContentSource::Archive);
+            engine.offer(&rebase(&seed), ContentSource::Archive);
         }
     }
 

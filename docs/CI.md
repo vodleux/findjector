@@ -6,10 +6,10 @@ Findjector can run on a schedule against systems you own and fail the job when s
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Scan finished; nothing reached the `--fail-on` level |
+| `0` | Finished; nothing reached the `--fail-on` level |
 | `1` | Error (configuration, unreadable input, report could not be written) |
 | `2` | Usage error |
-| `3` | A finding at or above `--fail-on`, or `diff --fail-on-new` found new findings |
+| `3` | A finding at or above `--fail-on`, or `diff --fail-on-new` or `recheck --fail-on-new` found something new |
 | `130` | Interrupted |
 
 `--fail-on` levels:
@@ -44,7 +44,7 @@ jobs:
       contents: read
       security-events: write
     env:
-      VERSION: v0.2.0
+      VERSION: v0.3.0
       FINDJECTOR_NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
     steps:
       - name: Install Findjector
@@ -78,6 +78,14 @@ findjector diff previous/findjector-example.com.json reports/findjector-example.
 ```
 
 The job then fails only when the new report adds a CVE finding, an exposure, a posture finding or a takeover candidate.
+
+Between scans, check the last report against current vulnerability data. This sends no request to the target:
+
+```sh
+findjector -q recheck reports/findjector-example.com.json --fail-on-new
+```
+
+The job fails when a CVE has been published for a version in that report, or when CISA has added one of its CVEs to KEV.
 
 ## Many targets
 

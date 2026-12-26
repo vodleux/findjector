@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
+use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -118,6 +120,18 @@ pub enum RangeMatch {
     Affected,
     NotAffected,
     Unusable,
+}
+
+fn title_range_pattern() -> Option<&'static Regex> {
+    static PATTERN: OnceLock<Option<Regex>> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| {
+            Regex::new(
+                r"(?:^|\s)v?([0-9]{1,6}(?:\.[0-9]{1,6}){1,5}) ?[-–] ?v?([0-9]{1,6}(?:\.[0-9]{1,6}){1,5})(?:\s|$)",
+            )
+            .ok()
+        })
+        .as_ref()
 }
 
 fn bound(version: Option<&String>, operator: Option<&String>) -> Option<(Version, String)> {
@@ -263,6 +277,26 @@ impl WpVulnerability {
             })
     }
 
+    pub fn narrower_range(&self, version: &Version) -> Option<String> {
+        if self
+            .operator
+            .min_version
+            .as_deref()
+            .is_some_and(|limit| !limit.is_empty())
+        {
+            return None;
+        }
+        self.source
+            .iter()
+            .filter_map(|source| source.name.as_deref())
+            .find_map(|title| {
+                let captures = title_range_pattern()?.captures(title)?;
+                let (first, last) = (captures.get(1)?.as_str(), captures.get(2)?.as_str());
+                let start = Version::parse(first, VersionScheme::Generic)?;
+                (*version < start).then(|| format!("{first} - {last}"))
+            })
+    }
+
     pub fn local_id(&self) -> Option<String> {
         let digest: String = self
             .uuid
@@ -398,5 +432,114 @@ mod tests {
         let text = r#"{"error":0,"message":null,"data":{"name":null,"plugin":"js_composer","link":null,"closed":null,"vulnerability":null}}"#;
         let parsed: WpResponse = serde_json::from_str(text).unwrap();
         assert!(!parsed.data.unwrap().is_known());
+    }
+    #[test]
+    fn a_title_range_warns_only_about_older_versions() {
+        let titled = |title: &str, min: Option<(&str, &str)>| WpVulnerability {
+            operator: range(min, Some(("lt", "8.9.3"))),
+            source: vec![
+                WpSource {
+                    name: Some("CVE-2024-37297".to_owned()),
+                    ..WpSource::default()
+                },
+                WpSource {
+                    name: Some(title.to_owned()),
+                    ..WpSource::default()
+                },
+            ],
+            ..WpVulnerability::default()
+        };
+        let entry = titled("WooCommerce 8.8.0 - 8.9.2 - Reflected XSS", None);
+        assert_eq!(
+            entry.narrower_range(&version("8.0.0")).as_deref(),
+            Some("8.8.0 - 8.9.2")
+        );
+        assert_eq!(entry.narrower_range(&version("8.8.0")), None);
+        assert_eq!(entry.narrower_range(&version("8.9.1")), None);
+        for title in [
+            "WooCommerce <= 8.9.2 - Reflected XSS",
+            "Example 2 - 5 items",
+            "Example 1.2.3-beta - XSS",
+        ] {
+            assert_eq!(titled(title, None).narrower_range(&version("0.1")), None);
+        }
+        let bounded = titled("Example 8.8.0-8.9.2 - XSS", Some(("ge", "8.0")));
+        assert_eq!(bounded.narrower_range(&version("8.1")), None);
+    }
+    #[test]
+    fn every_operator_is_compared_and_described() {
+        let cases = [
+            ("lt", "< 2.0", [true, false, false]),
+            ("le", "<= 2.0", [true, true, false]),
+            ("gt", "> 2.0", [false, false, true]),
+            ("ge", ">= 2.0", [false, true, true]),
+            ("eq", "= 2.0", [false, true, false]),
+        ];
+        for (operator, text, expected) in cases {
+            let single = range(None, Some((operator, "2.0")));
+            assert_eq!(single.describe(), text);
+            for (candidate, affected) in ["1.9", "2.0", "2.1"].into_iter().zip(expected) {
+                assert_eq!(
+                    single.check(&version(candidate)) == RangeMatch::Affected,
+                    affected,
+                    "{candidate} {text}"
+                );
+            }
+        }
+        assert_eq!(
+            range(Some(("ge", "1.0")), Some(("lt", "2.0"))).describe(),
+            ">= 1.0, < 2.0"
+        );
+        assert_eq!(range(None, Some(("near", "2.0"))).describe(), "");
+    }
+
+    #[test]
+    fn extension_flags_follow_the_record() {
+        let mut extension = WpExtension::default();
+        assert!(!extension.is_known() && !extension.is_closed());
+        assert_eq!(extension.slug(), None);
+        extension.vulnerability = Some(Vec::new());
+        assert!(!extension.is_known());
+        extension.vulnerability = Some(vec![WpVulnerability::default()]);
+        assert!(extension.is_known());
+        extension.vulnerability = None;
+        extension.name = Some("Example".to_owned());
+        assert!(extension.is_known());
+        extension.theme = Some("example-theme".to_owned());
+        assert_eq!(extension.slug(), Some("example-theme"));
+        extension.closed = Some("0".to_owned());
+        assert!(!extension.is_closed());
+        extension.closed = Some("1".to_owned());
+        assert!(extension.is_closed());
+        assert!(!WpRange::default().is_unfixed());
+        assert!(
+            WpRange {
+                unfixed: Some("1".to_owned()),
+                ..WpRange::default()
+            }
+            .is_unfixed()
+        );
+    }
+    #[test]
+    fn dates_and_scores_are_read_from_the_record() {
+        let scored = |score: &str| WpVulnerability {
+            impact: WpImpact {
+                cvss3: Some(WpCvss {
+                    score: Some(score.to_owned()),
+                    ..WpCvss::default()
+                }),
+                cvss4: None,
+            },
+            source: vec![WpSource {
+                date: Some("2024-06-12".to_owned()),
+                ..WpSource::default()
+            }],
+            ..WpVulnerability::default()
+        };
+        assert_eq!(scored("7.5").published(), Some("2024-06-12"));
+        assert!((scored(" 7.5 ").score().unwrap().score - 7.5).abs() < f64::EPSILON);
+        for invalid in ["10.1", "-1", "NaN", "inf", "n/a", ""] {
+            assert!(scored(invalid).score().is_none(), "{invalid}");
+        }
     }
 }

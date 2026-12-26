@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use findjector::discovery::{javascript, robots, sitemap, subdomain, urls};
+use findjector::fingerprint::wordpress::{ExtensionKind, parse_metadata, parse_product};
 use findjector::net::{cert, dns};
 use findjector::scope::{Scope, Target};
 use libfuzzer_sys::fuzz_target;
@@ -54,6 +55,18 @@ fuzz_target!(|data: &[u8]| {
     }
     for variant in subdomain::permutations(&text, "example.test", 20) {
         assert!(variant.ends_with(".example.test"));
+    }
+    for kind in [ExtensionKind::Plugin, ExtensionKind::Theme] {
+        if let Some(version) = parse_metadata(kind, &text).and_then(|metadata| metadata.version) {
+            assert!(
+                version
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+' | '_'))
+            );
+        }
+    }
+    if let Some((_, slug)) = parse_product(&text) {
+        assert!(!slug.contains(['/', '.', '\\', '%', '?', '#']));
     }
     if let Some(facts) = cert::parse(data) {
         assert!(facts.dns_names.len() <= 500);

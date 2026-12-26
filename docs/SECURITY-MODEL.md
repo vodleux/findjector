@@ -9,14 +9,14 @@ Findjector talks to systems that may be hostile. This document lists what it def
 | Target responses (headers, bodies, redirects, DNS) | Hostile | Size caps, scope checks, sanitisation, linear-time parsing |
 | Passive sources (crt.sh, CertSpotter, Wayback Machine) | Untrusted data | Names and archived URLs filtered to the target scope; names validated as hostnames |
 | Intel feeds (NVD, OSV, KEV, EPSS, Exploit-DB, endoflife.date, WPVulnerability) | Untrusted data from fixed HTTPS endpoints | TLS always verified, size caps, schema validation, CVE identifier validation |
-| Reports and checkpoints read back (`diff`, `--resume`) | Untrusted files | Size caps, schema version check, every text field re-sanitised, links rebuilt from validated identifiers |
+| Reports and checkpoints read back (`diff`, `recheck`, `--resume`) | Untrusted files | Size caps, schema version check, every text field re-sanitised, links rebuilt from validated identifiers |
 | External rule files (`--rules`) | Operator supplied | Strict schema, compiled-size limits, same-origin probe paths only |
 | Config file and environment | Operator supplied | Unknown keys rejected, values bounded, API key never logged |
 
 ## Network safety
 
 - **Scope.** A domain target covers the domain and its subdomains; an address target covers only that address. A target that is itself a public suffix (`com`, `co.uk`, `github.io`) or a single-label name is refused unless `--allow-public-suffix` is given, because its subdomains belong to other owners. Ports are limited to 80, 443 and the port given in the target. Every request and every redirect hop is checked against scope before it is sent.
-- **Address policy.** Loopback, private, link-local, reserved and unroutable addresses are refused unless `--allow-private` is given. An address given explicitly as the target is always allowed, because the operator named it. Cloud metadata addresses (169.254.169.254, 169.254.170.2, 100.100.100.200, fd00:ec2::254) are refused even then, unless the target itself is that address. IPv4-mapped, IPv4-translated, IPv4-compatible, NAT64, 6to4 and Teredo IPv6 forms are unwrapped before classification.
+- **Address policy.** Loopback, private, link-local, reserved and unroutable addresses are refused unless `--allow-private` is given. An address given explicitly as the target is always allowed, because the operator named it. Only `2000::/3` counts as public IPv6, without its documentation and protocol ranges. Cloud metadata addresses (169.254.169.254, 169.254.170.2, 169.254.170.23, 169.254.42.42, 100.100.100.200, 192.0.0.192, 168.63.129.16, fd00:ec2::254, fd00:ec2::23, fd20:ce::254, fd00:42::42) are refused even then, unless the target itself is that address. IPv4-mapped, IPv4-translated, IPv4-compatible, NAT64, 6to4 and Teredo IPv6 forms are unwrapped before classification.
 - **DNS rebinding.** Name resolution goes through a guarded resolver inside the HTTP client. The addresses the connection actually uses are the ones that passed the policy check, so a second DNS answer cannot redirect a request.
 - **Redirects** are followed manually, at most five hops, with loop detection.
 - **Limits.** Connect, read and total timeouts; at most 100 response headers and 64 KiB of header data; 2 MiB of raw body and 4 MiB after decompression; `br` and unknown encodings are not decoded.
@@ -25,6 +25,9 @@ Findjector talks to systems that may be hostile. This document lists what it def
 - **Methods.** The client used for targets sends only `GET` requests; it refuses `POST` by construction. The intel client may send `POST` with a JSON body, only to the configured OSV endpoint.
 - **Discovered names.** Host names found in page text, scripts, headers, redirects and certificates go through the same scope check and address policy as everything else. They are resolved before anything is fetched from them, names that do not resolve are dropped, and the total number of hosts stays under `--max-hosts`.
 - **Certificates.** The peer certificate is parsed by a small bounded DER reader (at most 64 KiB, at most 500 names, no recursion) only to report names, issuer and validity; it plays no part in TLS verification, which rustls performs.
+
+- **Third-party lookups.** Scans and rechecks name the detected products to the intel sources. For WordPress this includes the slug of every plugin and theme found with a version, which goes to WPVulnerability. `--offline` sends nothing.
+- **Recheck.** `findjector recheck` builds no client for the target. A report can only select products the rules know and WordPress slugs made of safe characters, and at most 1,000 extensions are looked up in one run.
 
 ## Output safety
 
@@ -35,7 +38,7 @@ Findjector talks to systems that may be hostile. This document lists what it def
 - The HTML report contains no JavaScript, loads nothing external, and sets `default-src 'none'`; target URLs are shown as text, not links.
 - CSV cells that start with `=`, `+`, `-`, `@`, tab, carriage return, `|` or `%` are prefixed so spreadsheets do not treat them as formulas.
 - Exposure checks record what was found, never the content: `.env` findings list variable names only, password and key files report counts and headers only.
-- Reports, checkpoints and cache files are written atomically with owner-only permissions.
+- Reports, checkpoints and cache files are written atomically with owner-only permissions. Directories Findjector creates are private; an existing output directory, or a shared directory used as the cache, keeps its permissions.
 
 ## Code safety
 
@@ -138,6 +141,19 @@ A seventh review followed the move to wordlist-independent discovery, posture ch
 | OSV matching | Ranges with versions the comparator could not parse (Python's `1.7c3`) lost their `fixed` event and became open-ended, so old advisories matched current releases | A range with an unparseable event is ignored; PEP 440 `c` releases are read as release candidates |
 | File reads | A file could be replaced between the regular-file check and the open | The opened descriptor is checked again |
 | Host extraction | The host-name pattern was case-insensitive in Unicode mode, so look-alike characters such as the Kelvin sign could match ASCII letters | The pattern matches ASCII only |
+
+An eighth review read every module again before 0.3.0:
+
+| Area | Problem | Fix |
+| --- | --- | --- |
+| File system | `--output-dir /tmp` or a shared cache directory was tightened to 0700, which broke it for other users when Findjector ran as root | Existing output directories keep their permissions, and shared directories are recognised before the cache is tightened |
+| Address policy | Some cloud metadata addresses were missing, and IPv6 space that is not globally routable counted as public | The list covers the documented addresses of the large providers; only `2000::/3` is public |
+| Crawler traps | Bookkeeping for trap detection grew without a limit on sites that generate endless links | It is capped in proportion to the URL budget |
+| Host cap | Hosts were cut alphabetically, so a domain with many subdomains could lose the target itself | The target and its `www` name come first |
+| Throttling | A later overload answer could shorten a pause the server had asked for | The longer pause wins |
+| Wildcard DNS | A wildcard with rotating addresses was not recognised | Every probe address counts, and a zone without a stable address drops all pure guesses |
+| Report files | Names cut at 80 characters could collide and overwrite an earlier report | Long names carry a hash of the full name |
+| Intel age | A cache file dated in the future stayed fresh | Timestamps more than an hour ahead are ignored |
 
 ## Operator responsibilities
 

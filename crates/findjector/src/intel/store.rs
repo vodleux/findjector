@@ -17,7 +17,7 @@ use crate::intel::wpvuln::{self, WpExtension, WpResponse, WpVulnerability};
 use crate::messages;
 use crate::report::model::{
     Confidence, CveFinding, CvssScore, EpssScore, ExploitReference, IntelSourceStatus,
-    KnownExploited, Lifecycle,
+    KnownExploited, Lifecycle, Note,
 };
 use crate::sanitize::SafeText;
 
@@ -30,6 +30,7 @@ pub struct Assessment {
     pub lifecycle: Option<Lifecycle>,
     pub vulnerability_note: SafeText,
     pub cves_checked: bool,
+    pub complete: bool,
     pub findings: Vec<CveFinding>,
 }
 
@@ -62,6 +63,12 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl IntelStore {
     pub fn open(root: &Path) -> Self {
+        let mut store = Self::without_tables(root);
+        store.load_tables();
+        store
+    }
+
+    pub fn without_tables(root: &Path) -> Self {
         let mut notes = Vec::new();
         let cache = match CacheStore::open(root.to_path_buf()) {
             Ok(cache) => Some(cache),
@@ -70,7 +77,7 @@ impl IntelStore {
                 None
             }
         };
-        let mut store = Self {
+        Self {
             cache,
             kev: BTreeMap::new(),
             epss: BTreeMap::new(),
@@ -80,9 +87,7 @@ impl IntelStore {
             eol: Mutex::new(BTreeMap::new()),
             wordpress: Mutex::new(BTreeMap::new()),
             notes: Mutex::new(notes),
-        };
-        store.load_tables();
-        store
+        }
     }
 
     pub fn empty() -> Self {
@@ -146,6 +151,17 @@ impl IntelStore {
 
     pub fn notes(&self) -> Vec<String> {
         lock(&self.notes).clone()
+    }
+
+    pub fn finish(&self, notes: &mut Vec<Note>) -> Vec<IntelSourceStatus> {
+        for line in self.notes() {
+            notes.push(Note::warning("intel", &line));
+        }
+        let sources = self.source_status();
+        if !sources.iter().any(|row| row.available) {
+            notes.push(Note::warning("intel", messages::INTEL_CACHE_MISSING));
+        }
+        sources
     }
 
     pub fn source_status(&self) -> Vec<IntelSourceStatus> {
@@ -290,10 +306,15 @@ impl IntelStore {
         id: &str,
         entry: &WpVulnerability,
         slug: &str,
-        version: &str,
+        version: &Version,
     ) -> CveFinding {
         let context = self.context(id);
         let mut caveats = Vec::new();
+        if let Some(range) = entry.narrower_range(version) {
+            caveats.push(SafeText::from_untrusted(&messages::caveat_narrower_range(
+                &range,
+            )));
+        }
         if entry.cve().is_none() {
             caveats.push(SafeText::from_trusted(messages::CAVEAT_POSSIBLE_DUPLICATE));
         }
@@ -316,7 +337,7 @@ impl IntelStore {
             exploit_references: context.exploit_references,
             match_evidence: SafeText::from_untrusted(&messages::wordpress_match_evidence(
                 slug,
-                version,
+                version.as_str(),
                 &entry.operator.describe(),
                 entry.advisory_link().unwrap_or_default(),
             )),
@@ -338,16 +359,21 @@ impl IntelStore {
                 extension.closed_reason.as_deref(),
             ));
         }
-        let finish = |note: &str, mut remarks: Vec<String>, checked, findings| {
-            remarks.insert(0, note.to_owned());
-            Assessment {
-                cpe: None,
-                lifecycle: None,
-                vulnerability_note: SafeText::from_untrusted(&remarks.join("; ")),
-                cves_checked: checked,
-                findings,
-            }
-        };
+        let finish =
+            |note: &str, mut remarks: Vec<String>, checked, mut findings: Vec<CveFinding>| {
+                sort_findings(&mut findings);
+                let truncated = findings.len() > MAX_FINDINGS_PER_TECHNOLOGY;
+                findings.truncate(MAX_FINDINGS_PER_TECHNOLOGY);
+                remarks.insert(0, note.to_owned());
+                Assessment {
+                    cpe: None,
+                    lifecycle: None,
+                    vulnerability_note: SafeText::from_untrusted(&remarks.join("; ")),
+                    cves_checked: checked,
+                    complete: checked && !truncated,
+                    findings,
+                }
+            };
         let Some(text) = version else {
             return finish(messages::VERSION_UNKNOWN_NOTE, remarks, false, Vec::new());
         };
@@ -379,18 +405,16 @@ impl IntelStore {
         let mut findings: Vec<CveFinding> = found
             .with_cve
             .iter()
-            .map(|(id, entry)| self.wordpress_finding(id, entry, slug, text))
+            .map(|(id, entry)| self.wordpress_finding(id, entry, slug, &parsed))
             .collect();
         findings.extend(found.without_cve.iter().filter_map(|entry| {
             entry
                 .local_id()
-                .map(|id| self.wordpress_finding(&id, entry, slug, text))
+                .map(|id| self.wordpress_finding(&id, entry, slug, &parsed))
         }));
         if found.unusable > 0 {
             remarks.push(messages::wordpress_unusable_records(found.unusable));
         }
-        sort_findings(&mut findings);
-        findings.truncate(MAX_FINDINGS_PER_TECHNOLOGY);
         let note = if findings.is_empty() {
             messages::WORDPRESS_NO_MATCH_NOTE
         } else {
@@ -613,6 +637,7 @@ impl IntelStore {
             lifecycle: None,
             vulnerability_note: SafeText::from_trusted(note),
             cves_checked: false,
+            complete: false,
             findings: Vec::new(),
         };
         let Some(text) = version else {
@@ -627,6 +652,7 @@ impl IntelStore {
             lifecycle: lifecycle.clone(),
             vulnerability_note: SafeText::from_trusted(note),
             cves_checked: false,
+            complete: false,
             findings: Vec::new(),
         };
         if confidence == Confidence::Low || !product.is_exact_version(text) {
@@ -639,18 +665,19 @@ impl IntelStore {
                     lifecycle,
                     vulnerability_note: SafeText::from_untrusted(note),
                     cves_checked: false,
+                    complete: true,
                     findings: Vec::new(),
                 },
                 None => partial(messages::NO_CPE_NOTE),
             };
         }
         let mut findings: Vec<CveFinding> = Vec::new();
-        let mut any_cache = false;
+        let mut cached = 0_usize;
         for (vendor, name) in &product.cpes {
             let Some(entries) = self.nvd_entries(vendor, name) else {
                 continue;
             };
-            any_cache = true;
+            cached = cached.saturating_add(1);
             for vulnerability in entries.iter() {
                 if nvd::is_rejected(&vulnerability.cve)
                     || !nvd::is_valid_cve_id(&vulnerability.cve.id)
@@ -671,7 +698,7 @@ impl IntelStore {
             let Some(entries) = self.osv_entries(ecosystem, package) else {
                 continue;
             };
-            any_cache = true;
+            cached = cached.saturating_add(1);
             for vulnerability in entries.iter() {
                 if !osv::affects(vulnerability, ecosystem, package, text) {
                     continue;
@@ -683,10 +710,12 @@ impl IntelStore {
                 findings.push(self.osv_finding(vulnerability, ecosystem, package, text));
             }
         }
-        if !any_cache {
+        if cached == 0 {
             return partial(messages::NVD_CACHE_MISSING_NOTE);
         }
         sort_findings(&mut findings);
+        let all_cached = cached == product.cpes.len().saturating_add(product.osv.len());
+        let truncated = findings.len() > MAX_FINDINGS_PER_TECHNOLOGY;
         findings.truncate(MAX_FINDINGS_PER_TECHNOLOGY);
         let note = match (findings.is_empty(), distro) {
             (true, _) => messages::NO_MATCHING_CVE_NOTE,
@@ -696,8 +725,13 @@ impl IntelStore {
         Assessment {
             cpe,
             lifecycle,
-            vulnerability_note: SafeText::from_trusted(note),
+            vulnerability_note: if all_cached {
+                SafeText::from_trusted(note)
+            } else {
+                SafeText::from_trusted(&format!("{note}; {}", messages::PARTIAL_DATA_NOTE))
+            },
             cves_checked: true,
+            complete: all_cached && !truncated,
             findings,
         }
     }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use url::Url;
 
 use crate::discovery::content::ResponseObserver;
+use crate::discovery::urls::same_origin;
 use crate::intel::version::Version;
 use crate::markup::{HtmlFacts, LinkKind};
 use crate::messages;
@@ -20,7 +21,8 @@ const BODY_SCAN_BYTES: usize = 512 * 1024;
 const EVIDENCE_CHARS: usize = 160;
 const MAX_SIGNALS_PER_PRODUCT: usize = 12;
 const MAX_PROBES_PER_HOST: usize = 24;
-const MAX_WORDPRESS_SLUGS: usize = 60;
+const MAX_WORDPRESS_SLUGS: usize = 100;
+const SCRIPT_CATEGORY: &str = "javascript_";
 
 #[derive(Debug, Clone)]
 struct Hit {
@@ -146,17 +148,22 @@ fn compatible(shorter: &Version, longer: &Version) -> bool {
         && shorter.is_plain_release()
 }
 
-fn choose_version(product: &Product, hits: &[Hit]) -> Option<VersionChoice> {
-    let mut parsed: Vec<(Version, &Hit)> = hits
+struct VersionGroup {
+    text: String,
+    sources: BTreeSet<String>,
+    support: usize,
+    members: Vec<usize>,
+}
+
+fn version_groups(product: &Product, hits: &[Hit]) -> Vec<VersionGroup> {
+    let mut parsed: Vec<(Version, usize, &Hit)> = hits
         .iter()
-        .filter_map(|hit| {
+        .enumerate()
+        .filter_map(|(position, hit)| {
             let text = hit.version.as_deref()?;
-            Version::parse(text, product.scheme).map(|version| (version, hit))
+            Version::parse(text, product.scheme).map(|version| (version, position, hit))
         })
         .collect();
-    if parsed.is_empty() {
-        return None;
-    }
     parsed.sort_by(|left, right| {
         right
             .0
@@ -164,39 +171,102 @@ fn choose_version(product: &Product, hits: &[Hit]) -> Option<VersionChoice> {
             .cmp(&left.0.component_count())
             .then_with(|| left.0.as_str().cmp(right.0.as_str()))
     });
-    let mut best: Option<(usize, &Version, BTreeSet<String>)> = None;
-    let mut groups = 0_usize;
-    let mut covered: Vec<bool> = vec![false; parsed.len()];
-    for (index, (candidate, _)) in parsed.iter().enumerate() {
-        if covered.get(index).copied().unwrap_or(true) {
+    let mut groups: Vec<VersionGroup> = Vec::new();
+    let mut covered: BTreeSet<usize> = BTreeSet::new();
+    for (candidate, position, _) in &parsed {
+        if covered.contains(position) {
             continue;
         }
-        groups = groups.saturating_add(1);
-        let mut sources = BTreeSet::new();
-        let mut support = 0_usize;
-        for (other_index, (other, hit)) in parsed.iter().enumerate() {
+        let mut group = VersionGroup {
+            text: candidate.as_str().to_owned(),
+            sources: BTreeSet::new(),
+            support: 0,
+            members: Vec::new(),
+        };
+        for (other, other_position, hit) in &parsed {
             if other == candidate || compatible(other, candidate) {
-                if let Some(slot) = covered.get_mut(other_index) {
-                    *slot = true;
-                }
-                sources.insert(hit.source.clone());
-                support = support.saturating_add(1);
+                covered.insert(*other_position);
+                group.sources.insert(hit.source.clone());
+                group.support = group.support.saturating_add(1);
+                group.members.push(*other_position);
             }
         }
-        let better = best.as_ref().is_none_or(|(best_support, best_version, _)| {
-            support > *best_support
-                || (support == *best_support
-                    && candidate.component_count() > best_version.component_count())
-        });
-        if better {
-            best = Some((support, candidate, sources));
+        groups.push(group);
+    }
+    groups
+}
+
+fn choose_version(product: &Product, hits: &[Hit]) -> Option<VersionChoice> {
+    let groups = version_groups(product, hits);
+    let conflicting = groups.len() > 1;
+    let mut best: Option<VersionGroup> = None;
+    for group in groups {
+        if best
+            .as_ref()
+            .is_none_or(|best| group.support > best.support)
+        {
+            best = Some(group);
         }
     }
-    best.map(|(_, version, sources)| VersionChoice {
-        text: version.as_str().to_owned(),
-        supporting_sources: sources,
-        conflicting: groups > 1,
+    best.map(|group| VersionChoice {
+        text: group.text,
+        supporting_sources: group.sources,
+        conflicting,
     })
+}
+
+fn script_copies(product: &Product, hits: &[Hit]) -> Vec<(VersionChoice, Vec<SignalRecord>)> {
+    if !product.category.starts_with(SCRIPT_CATEGORY) {
+        return Vec::new();
+    }
+    let groups = version_groups(product, hits);
+    if groups.len() < 2 {
+        return Vec::new();
+    }
+    groups
+        .into_iter()
+        .map(|group| {
+            let signals = hits
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| group.members.contains(position))
+                .map(|(_, hit)| hit.record.clone())
+                .collect();
+            (
+                VersionChoice {
+                    text: group.text,
+                    supporting_sources: group.sources,
+                    conflicting: false,
+                },
+                signals,
+            )
+        })
+        .collect()
+}
+
+fn technology(
+    product: &Product,
+    choice: Option<&VersionChoice>,
+    distro: bool,
+    mut signals: Vec<SignalRecord>,
+) -> Technology {
+    let (confidence, reason) = assess_confidence(product, choice, distro);
+    signals.sort();
+    Technology {
+        product: product.id.clone(),
+        name: product.name.clone(),
+        category: product.category.clone(),
+        version: choice.map(|choice| SafeText::from_untrusted(&choice.text)),
+        confidence,
+        confidence_reason: SafeText::from_trusted(&reason),
+        distribution_hint: distro.then(|| SafeText::from_trusted(messages::DISTRIBUTION_HINT)),
+        signals,
+        cpe: None,
+        lifecycle: None,
+        vulnerability_note: SafeText::from_trusted(messages::VERSION_UNKNOWN_NOTE),
+        cves_checked: false,
+        findings: Vec::new(),
+    }
 }
 
 fn assess_confidence(
@@ -381,7 +451,8 @@ impl Collector {
             if target.path() == response.url.path() {
                 continue;
             }
-            self.wordpress.observe_path(target.path());
+            self.wordpress
+                .observe_path(target.path(), same_origin(&target, &response.url));
             if link.kind != LinkKind::Script && link.kind != LinkKind::Stylesheet {
                 continue;
             }
@@ -434,35 +505,22 @@ impl Collector {
             let Some(product) = self.rules.product(*index) else {
                 continue;
             };
-            let distro = hits.iter().any(|hit| hit.distro);
-            let choice = choose_version(product, hits);
-            let (confidence, reason) = assess_confidence(product, choice.as_ref(), distro);
-            let mut signals: Vec<SignalRecord> =
-                hits.iter().map(|hit| hit.record.clone()).collect();
-            signals.sort();
-            output.push(Technology {
-                product: product.id.clone(),
-                name: product.name.clone(),
-                category: product.category.clone(),
-                version: choice
-                    .as_ref()
-                    .map(|choice| SafeText::from_untrusted(&choice.text)),
-                confidence,
-                confidence_reason: SafeText::from_trusted(&reason),
-                distribution_hint: distro
-                    .then(|| SafeText::from_trusted(messages::DISTRIBUTION_HINT)),
-                signals,
-                cpe: None,
-                lifecycle: None,
-                vulnerability_note: SafeText::from_trusted(messages::VERSION_UNKNOWN_NOTE),
-                cves_checked: false,
-                findings: Vec::new(),
-            });
+            let copies = script_copies(product, hits);
+            if copies.is_empty() {
+                let distro = hits.iter().any(|hit| hit.distro);
+                let choice = choose_version(product, hits);
+                let signals = hits.iter().map(|hit| hit.record.clone()).collect();
+                output.push(technology(product, choice.as_ref(), distro, signals));
+            }
+            for (choice, signals) in copies {
+                output.push(technology(product, Some(&choice), false, signals));
+            }
         }
         output.sort_by(|left, right| {
             left.category
                 .cmp(&right.category)
                 .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left.version.cmp(&right.version))
         });
         output
     }
@@ -494,7 +552,7 @@ impl ResponseObserver for Collector {
         let rules = Arc::clone(&self.rules);
         let path = response.url.path().to_owned();
         if (200..300).contains(&response.status) {
-            self.wordpress.observe_path(&path);
+            self.wordpress.observe_path(&path, true);
         }
         if (200..400).contains(&response.status) {
             let indices: Vec<(RuleKind, usize)> = matching_indices(&rules.url, &path)
@@ -943,6 +1001,105 @@ mod tests {
         );
         let technologies = collector.finish();
         assert_eq!(find(&technologies, "php").confidence, Confidence::Low);
+    }
+
+    #[test]
+    fn two_versions_of_a_script_library_are_two_entries() {
+        let mut collector = Collector::new(rules());
+        let page = r#"<html><script src="/lodash@4.17.20/lodash.js"></script><script src="/lodash@3.10.1/lodash.js"></script></html>"#;
+        observe(
+            &mut collector,
+            &response(
+                "http://example.test/",
+                &[("Content-Type", "text/html")],
+                page,
+            ),
+        );
+        let technologies = collector.finish();
+        let versions: Vec<&str> = technologies
+            .iter()
+            .filter(|technology| technology.product == "lodash")
+            .filter_map(|technology| technology.version.as_ref().map(SafeText::as_str))
+            .collect();
+        assert_eq!(versions, ["3.10.1", "4.17.20"]);
+    }
+
+    #[test]
+    fn the_best_supported_of_conflicting_versions_is_shown() {
+        let rules = rules();
+        let product = rules.product(rules.find("php").unwrap()).unwrap();
+        let shown = |versions: &[&str]| {
+            let hits: Vec<Hit> = versions
+                .iter()
+                .enumerate()
+                .map(|(index, version)| Hit {
+                    source: format!("source {index}"),
+                    record: SignalRecord {
+                        kind: "header".to_owned(),
+                        url: SafeText::from_trusted("http://example.test/"),
+                        evidence: SafeText::from_trusted(version),
+                    },
+                    version: Some((*version).to_owned()),
+                    distro: false,
+                })
+                .collect();
+            let choice = choose_version(product, &hits).unwrap();
+            (
+                choice.text,
+                choice.supporting_sources.len(),
+                choice.conflicting,
+            )
+        };
+        assert_eq!(shown(&["7.4.3"]), ("7.4.3".to_owned(), 1, false));
+        assert_eq!(shown(&["7.4.3", "7.4"]), ("7.4.3".to_owned(), 2, false));
+        let supported = ("8.2".to_owned(), 2, true);
+        assert_eq!(shown(&["7.4.3", "8.2", "8.2"]), supported);
+        assert_eq!(shown(&["8.2", "7.4.3", "8.2"]), supported);
+        assert_eq!(shown(&["8.2", "7.4.3"]), ("7.4.3".to_owned(), 1, true));
+        assert_eq!(shown(&["7.4.3", "8.2"]), ("7.4.3".to_owned(), 1, true));
+        assert_eq!(shown(&["7.4.3", "7.4", "8.2.1"]).0, "7.4.3");
+        assert_eq!(shown(&["8.2.1", "7.4", "7.4.3"]).0, "7.4.3");
+    }
+
+    #[test]
+    fn copies_of_a_script_library_are_reported_separately() {
+        let mut collector = Collector::new(rules());
+        observe(
+            &mut collector,
+            &response(
+                "http://example.test/",
+                &[("Content-Type", "text/html")],
+                r#"<html><script src="/a/jquery-3.7.1.min.js"></script><script src="/b/jquery-1.12.4.min.js"></script><script src="/c/jquery-2.2.4.min.js"></script></html>"#,
+            ),
+        );
+        observe(
+            &mut collector,
+            &response(
+                "http://example.test/b/jquery-1.12.4.min.js",
+                &[("Content-Type", "application/javascript")],
+                "/*! jQuery v1.12.4 | (c) jQuery Foundation */",
+            ),
+        );
+        let copies: Vec<(String, Confidence, usize)> = collector
+            .finish()
+            .into_iter()
+            .filter(|technology| technology.product == "jquery")
+            .map(|technology| {
+                (
+                    technology.version.unwrap().as_str().to_owned(),
+                    technology.confidence,
+                    technology.signals.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            copies,
+            [
+                ("1.12.4".to_owned(), Confidence::High, 2),
+                ("2.2.4".to_owned(), Confidence::Medium, 1),
+                ("3.7.1".to_owned(), Confidence::Medium, 1),
+            ]
+        );
     }
 
     #[test]

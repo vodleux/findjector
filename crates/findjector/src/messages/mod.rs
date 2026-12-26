@@ -38,7 +38,7 @@ pub const CLI_SCAN_FAIL_ON: &str =
     "Exit with code 3 when a finding at or above this severity is reported (for CI)";
 pub const CLI_SCAN_JSONL: &str =
     "Stream one JSON object per finished host and per finished target to this new file";
-pub const CLI_DIFF_FAIL_ON_NEW: &str = "Exit with code 3 when the newer report adds CVEs, exposures, posture findings or takeover candidates";
+pub const CLI_DIFF_FAIL_ON_NEW: &str = "Exit with code 3 when the newer report adds CVEs, KEV listings, exposures, posture findings or takeover candidates";
 pub const CLI_SCAN_JSON: &str = "Write the JSON report to this file";
 pub const CLI_SCAN_MARKDOWN: &str = "Write the Markdown report to this file";
 pub const CLI_SCAN_WORDLIST: &str = "Wordlist for content discovery (default: embedded list)";
@@ -87,6 +87,11 @@ pub const CLI_DIFF_USAGE: &str = "findjector diff [OPTIONS] <BEFORE> <AFTER>";
 pub const CLI_DIFF_BEFORE: &str = "Older JSON report";
 pub const CLI_DIFF_AFTER: &str = "Newer JSON report";
 pub const CLI_DIFF_JSON: &str = "Print the difference as JSON instead of Markdown";
+pub const CLI_RECHECK_ABOUT: &str = "Match the versions in a JSON report against current vulnerability data, without contacting the target";
+pub const CLI_RECHECK_USAGE: &str = "findjector recheck [OPTIONS] <REPORT>";
+pub const CLI_RECHECK_REPORT: &str = "JSON report written by an earlier scan";
+pub const CLI_RECHECK_FAIL_ON_NEW: &str =
+    "Exit with code 3 when a CVE is new or has been added to CISA KEV since the report";
 pub const CLI_RULES_ABOUT: &str = "List or validate fingerprint rules";
 pub const CLI_RULES_USAGE: &str = "findjector rules <list|check> [OPTIONS]";
 pub const CLI_RULES_LIST_ABOUT: &str = "List known products and rule counts";
@@ -377,6 +382,22 @@ pub fn content_challenges_skipped(count: usize) -> String {
 }
 
 pub const SCAN_INTERRUPTED: &str = "scan interrupted by user";
+pub const RECHECK_STOPPING: &str =
+    "stopping without writing a report; press Ctrl-C again to quit now";
+pub const RECHECK_INTERRUPTED: &str = "recheck interrupted; no report was written";
+
+pub fn recheck_versions_note(scanned: &str) -> String {
+    format!(
+        "vulnerability data was matched again without contacting the target; versions are those seen by the scan of {scanned}"
+    )
+}
+
+pub fn recheck_kept_note(products: &str) -> String {
+    format!(
+        "vulnerability data is missing or incomplete, so the earlier results were kept for: {products}"
+    )
+}
+
 pub const SCAN_STOPPING: &str = "stopping: finishing requests in flight and writing a partial report; press Ctrl-C again to quit now";
 
 pub fn scan_progress(stage: &str, detail: &str) -> String {
@@ -455,6 +476,7 @@ pub const VERSION_UNPARSEABLE_NOTE: &str =
     "version string not recognised; no CVE mapping performed";
 pub const VERSION_INCOMPLETE_NOTE: &str =
     "version is partial or low confidence; no CVE mapping performed";
+pub const PARTIAL_DATA_NOTE: &str = "part of the vulnerability data for this product is not cached";
 pub const NO_CPE_NOTE: &str =
     "no CPE or OSV package mapping for this product; CVE matching not available";
 pub const NVD_CACHE_MISSING_NOTE: &str =
@@ -486,6 +508,10 @@ pub fn negated_condition(condition: &str) -> String {
 
 pub fn more_conditions(count: usize) -> String {
     format!("{count} more")
+}
+
+pub fn condition_build(build: &str) -> String {
+    format!("the {build} build")
 }
 
 pub fn caveat_conditions(conditions: &str) -> String {
@@ -527,6 +553,12 @@ pub const WORDPRESS_NO_MATCH_NOTE: &str =
     "no WPVulnerability record matches this exact version in the local cache";
 pub const WORDPRESS_FOUND_NOTE: &str = "version falls inside WPVulnerability affected ranges; potentially affected, verify before acting";
 pub const WORDPRESS_STATEMENT: &str = "WPVulnerability lists the detected version as affected";
+pub fn caveat_narrower_range(range: &str) -> String {
+    format!(
+        "an advisory for this issue names only versions {range} as affected, which does not include the detected version"
+    )
+}
+
 pub const CAVEAT_UNFIXED: &str = "no fixed version is known";
 pub const CAVEAT_POSSIBLE_DUPLICATE: &str =
     "no CVE assigned; may describe the same issue as a CVE fixed in the same version";
@@ -551,6 +583,10 @@ pub fn wordpress_match_evidence(slug: &str, version: &str, range: &str, link: &s
         format!("; {link}")
     };
     format!("WPVulnerability: {slug} {version} is in range {range}{source}")
+}
+
+pub fn wordpress_lookups_capped(limit: usize, total: usize) -> String {
+    format!("only {limit} of {total} WordPress extensions were looked up")
 }
 
 pub fn wordpress_fetched_on_demand(kind: &str, slug: &str) -> String {
@@ -660,6 +696,14 @@ pub fn resume_save_failed(detail: &str) -> String {
 
 pub fn resume_target_mismatch(saved: &str, requested: &str) -> String {
     format!("checkpoint belongs to {saved}, not {requested}")
+}
+
+pub fn targets_file_incomplete(path: &str, used: usize) -> String {
+    format!("{path} is too large or has overlong lines; only {used} targets are used")
+}
+
+pub fn wordpress_extensions_capped(limit: usize) -> String {
+    format!("only the first {limit} WordPress plugins and themes were examined")
 }
 
 pub fn hosts_capped(found: usize, limit: usize) -> String {

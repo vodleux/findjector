@@ -74,6 +74,7 @@ pub struct Target {
     pub host: TargetHost,
     pub scheme: Option<Scheme>,
     pub port: Option<u16>,
+    pub entry: Option<Url>,
 }
 
 impl Target {
@@ -114,6 +115,7 @@ impl Target {
             host,
             scheme: has_scheme.then_some(parsed_scheme),
             port: parsed.port(),
+            entry: (parsed.path() != "/" || parsed.query().is_some()).then_some(parsed),
         })
     }
 
@@ -150,6 +152,10 @@ impl Target {
         pairs.push((Scheme::Http, HTTP_PORT));
 
         let mut origins: Vec<Url> = Vec::new();
+        let host = match host.parse::<Ipv6Addr>() {
+            Ok(address) => format!("[{address}]"),
+            Err(_) => host.to_owned(),
+        };
         for (scheme, port) in pairs {
             let text = if port == scheme.default_port() {
                 format!("{}://{host}/", scheme.as_str())
@@ -303,13 +309,22 @@ pub enum AddressClass {
     Unroutable,
 }
 
-const METADATA_V4: [Ipv4Addr; 3] = [
+const METADATA_V4: [Ipv4Addr; 7] = [
     Ipv4Addr::new(169, 254, 169, 254),
     Ipv4Addr::new(169, 254, 170, 2),
+    Ipv4Addr::new(169, 254, 170, 23),
+    Ipv4Addr::new(169, 254, 42, 42),
     Ipv4Addr::new(100, 100, 100, 200),
+    Ipv4Addr::new(192, 0, 0, 192),
+    Ipv4Addr::new(168, 63, 129, 16),
 ];
 
-const METADATA_V6: [Ipv6Addr; 1] = [Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)];
+const METADATA_V6: [Ipv6Addr; 4] = [
+    Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
+    Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023),
+    Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254),
+    Ipv6Addr::new(0xfd00, 0x0042, 0, 0, 0, 0, 0, 0x0042),
+];
 
 pub fn classify(address: IpAddr) -> AddressClass {
     match address {
@@ -402,8 +417,11 @@ fn classify_v6(address: Ipv6Addr) -> AddressClass {
         return AddressClass::Private;
     }
     let second = address.segments().get(1).copied().unwrap_or(0);
-    let is_discard = first == 0x0100 && address.segments().get(1..4) == Some(&[0, 0, 0][..]);
-    if (first == 0x2001 && second == 0x0db8) || is_discard {
+    let is_global_unicast = first & 0xe000 == 0x2000;
+    let is_documentation =
+        (first == 0x2001 && second == 0x0db8) || (first == 0x3fff && second <= 0x0fff);
+    let is_protocol_assignment = first == 0x2001 && second < 0x0200;
+    if !is_global_unicast || is_documentation || is_protocol_assignment {
         return AddressClass::Reserved;
     }
     AddressClass::Public
@@ -491,7 +509,25 @@ mod tests {
     }
 
     #[test]
-    fn explicit_scheme_and_port_come_first_and_path_is_ignored() {
+    fn a_path_in_the_target_is_kept_as_the_entry_point() {
+        let entry = |text: &str| {
+            Target::parse(text)
+                .unwrap()
+                .entry
+                .map(|url| url.path().to_owned())
+        };
+        assert_eq!(
+            entry("https://target.test/app/?x=1").as_deref(),
+            Some("/app/")
+        );
+        assert_eq!(entry("target.test/app").as_deref(), Some("/app"));
+        assert_eq!(entry("https://target.test/?x=1").as_deref(), Some("/"));
+        assert_eq!(entry("https://target.test/"), None);
+        assert_eq!(entry("target.test"), None);
+    }
+
+    #[test]
+    fn explicit_scheme_and_port_come_first() {
         let target = Target::parse("http://target.test:8080/path?x=1").unwrap();
         assert_eq!(
             origin_texts(&target, "www.target.test"),
@@ -733,16 +769,16 @@ mod tests {
         assert_eq!(class_of("::ffff:0:127.0.0.1"), AddressClass::Loopback);
         assert_eq!(class_of("::10.0.0.1"), AddressClass::Private);
         assert_eq!(class_of("::2"), AddressClass::Unroutable);
-        assert_eq!(class_of("1::10.0.0.1"), AddressClass::Public);
-        assert_eq!(class_of("0:1::a00:1"), AddressClass::Public);
-        assert_eq!(class_of("0:0:1::a00:1"), AddressClass::Public);
-        assert_eq!(class_of("0:0:0:1::a00:1"), AddressClass::Public);
-        assert_eq!(class_of("::1:0:a00:1"), AddressClass::Public);
-        assert_eq!(class_of("::1:ffff:a00:1"), AddressClass::Public);
-        assert_eq!(class_of("64:ff9b::1:0:a00:1"), AddressClass::Public);
-        assert_eq!(class_of("64:ff9b:0:1::a00:1"), AddressClass::Public);
-        assert_eq!(class_of("65:ff9b::a00:1"), AddressClass::Public);
-        assert_eq!(class_of("64:ff9c::a00:1"), AddressClass::Public);
+        assert_eq!(class_of("1::10.0.0.1"), AddressClass::Reserved);
+        assert_eq!(class_of("0:1::a00:1"), AddressClass::Reserved);
+        assert_eq!(class_of("0:0:1::a00:1"), AddressClass::Reserved);
+        assert_eq!(class_of("0:0:0:1::a00:1"), AddressClass::Reserved);
+        assert_eq!(class_of("::1:0:a00:1"), AddressClass::Reserved);
+        assert_eq!(class_of("::1:ffff:a00:1"), AddressClass::Reserved);
+        assert_eq!(class_of("64:ff9b::1:0:a00:1"), AddressClass::Reserved);
+        assert_eq!(class_of("64:ff9b:0:1::a00:1"), AddressClass::Reserved);
+        assert_eq!(class_of("65:ff9b::a00:1"), AddressClass::Reserved);
+        assert_eq!(class_of("64:ff9c::a00:1"), AddressClass::Reserved);
         assert_eq!(
             class_of("2001:0:4136:e378:8000:63bf:f5ff:fffe"),
             AddressClass::Private
@@ -751,14 +787,88 @@ mod tests {
             class_of("2001:0:4136:e378:8000:63bf:3fff:fff7"),
             AddressClass::Reserved
         );
-        assert_eq!(class_of("2001:1::1"), AddressClass::Public);
+        assert_eq!(class_of("2001:1::1"), AddressClass::Reserved);
         assert_eq!(class_of("2002:a9fe:a9fe::"), AddressClass::Metadata);
-        assert_eq!(class_of("100:0:0:1::1"), AddressClass::Public);
-        assert_eq!(class_of("100:1::1"), AddressClass::Public);
-        assert_eq!(class_of("101::1"), AddressClass::Public);
+        assert_eq!(class_of("100:0:0:1::1"), AddressClass::Reserved);
+        assert_eq!(class_of("100:1::1"), AddressClass::Reserved);
+        assert_eq!(class_of("101::1"), AddressClass::Reserved);
         assert_eq!(class_of("2001:db9::1"), AddressClass::Public);
-        assert_eq!(class_of("fe7f::1"), AddressClass::Public);
+        assert_eq!(class_of("fe7f::1"), AddressClass::Reserved);
         assert_eq!(class_of("ff02::1"), AddressClass::Unroutable);
+    }
+
+    #[test]
+    fn only_global_unicast_ipv6_is_public() {
+        for public in [
+            "2000::1",
+            "2001:200::1",
+            "2001:4860:4860::8888",
+            "2a00:1450::1",
+            "3fff:1000::1",
+            "3ffe::1",
+        ] {
+            assert_eq!(class_of(public), AddressClass::Public, "{public}");
+        }
+        for reserved in [
+            "1fff::1",
+            "4000::1",
+            "5f00::1",
+            "2001:2::1",
+            "2001:1ff::1",
+            "3fff::1",
+            "3fff:fff::1",
+        ] {
+            assert_eq!(class_of(reserved), AddressClass::Reserved, "{reserved}");
+        }
+    }
+
+    #[test]
+    fn cloud_metadata_services_are_refused_even_for_private_targets() {
+        let policy = AddressPolicy::new(true);
+        for address in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "169.254.170.23",
+            "169.254.42.42",
+            "100.100.100.200",
+            "192.0.0.192",
+            "168.63.129.16",
+            "::ffff:168.63.129.16",
+            "fd00:ec2::254",
+            "fd00:ec2::23",
+            "fd20:ce::254",
+            "fd00:42::42",
+        ] {
+            let parsed: IpAddr = address.parse().unwrap();
+            assert_eq!(classify(parsed), AddressClass::Metadata, "{address}");
+            assert!(policy.check(parsed).is_err(), "{address}");
+        }
+        assert_eq!(class_of("168.63.129.17"), AddressClass::Public);
+    }
+
+    #[test]
+    fn ipv6_targets_get_bracketed_origins() {
+        let target = Target::parse("http://[2001:db8::1]:8080/").unwrap();
+        let origins: Vec<String> = target
+            .candidate_origins(&target.scan_seed_host())
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            origins,
+            [
+                "http://[2001:db8::1]:8080/",
+                "https://[2001:db8::1]/",
+                "http://[2001:db8::1]/"
+            ]
+        );
+        let scope = Scope::for_target(&target);
+        assert!(
+            target
+                .candidate_origins(&target.scan_seed_host())
+                .iter()
+                .all(|origin| scope.contains_url(origin))
+        );
     }
 
     #[test]

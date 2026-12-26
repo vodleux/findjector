@@ -61,6 +61,14 @@ pub enum Command {
     Diff(DiffArgs),
 
     #[command(
+        about = messages::CLI_RECHECK_ABOUT,
+        override_usage = messages::CLI_RECHECK_USAGE,
+        help_template = messages::CLI_HELP_TEMPLATE,
+        next_help_heading = messages::CLI_HEADING_OPTIONS
+    )]
+    Recheck(Box<RecheckArgs>),
+
+    #[command(
         about = messages::CLI_RULES_ABOUT,
         override_usage = messages::CLI_RULES_USAGE,
         help_template = messages::CLI_HELP_TEMPLATE,
@@ -84,23 +92,8 @@ pub enum FailLevel {
     Critical,
 }
 
-#[derive(Debug, Clone, Args)]
-pub struct ScanArgs {
-    #[arg(value_name = "TARGET", required_unless_present = "targets_file", help = messages::CLI_SCAN_TARGET, help_heading = messages::CLI_HEADING_ARGUMENTS, display_order = 1)]
-    pub target: Option<String>,
-
-    #[arg(short = 'T', long, value_name = "FILE", help = messages::CLI_SCAN_TARGETS_FILE, help_heading = messages::CLI_HEADING_ARGUMENTS, display_order = 2)]
-    pub targets_file: Option<PathBuf>,
-
-    #[arg(long, value_enum, value_name = "PROFILE", help = messages::CLI_SCAN_PROFILE, help_heading = messages::CLI_HEADING_LIMITS)]
-    pub profile: Option<Profile>,
-
-    #[arg(long, value_enum, value_name = "SEVERITY", help = messages::CLI_SCAN_FAIL_ON, help_heading = messages::CLI_HEADING_OUTPUT)]
-    pub fail_on: Option<FailLevel>,
-
-    #[arg(long, value_name = "FILE", help = messages::CLI_SCAN_JSONL, help_heading = messages::CLI_HEADING_OUTPUT)]
-    pub jsonl: Option<PathBuf>,
-
+#[derive(Debug, Clone, Default, Args)]
+pub struct OutputArgs {
     #[arg(long, value_name = "FILE", help = messages::CLI_SCAN_JSON, help_heading = messages::CLI_HEADING_OUTPUT)]
     pub json: Option<PathBuf>,
 
@@ -118,6 +111,27 @@ pub struct ScanArgs {
 
     #[arg(short = 'o', long, value_name = "DIR", help = messages::CLI_SCAN_OUTPUT_DIR, help_heading = messages::CLI_HEADING_OUTPUT)]
     pub output_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ScanArgs {
+    #[arg(value_name = "TARGET", required_unless_present = "targets_file", help = messages::CLI_SCAN_TARGET, help_heading = messages::CLI_HEADING_ARGUMENTS, display_order = 1)]
+    pub target: Option<String>,
+
+    #[arg(short = 'T', long, value_name = "FILE", help = messages::CLI_SCAN_TARGETS_FILE, help_heading = messages::CLI_HEADING_ARGUMENTS, display_order = 2)]
+    pub targets_file: Option<PathBuf>,
+
+    #[arg(long, value_enum, value_name = "PROFILE", help = messages::CLI_SCAN_PROFILE, help_heading = messages::CLI_HEADING_LIMITS)]
+    pub profile: Option<Profile>,
+
+    #[arg(long, value_enum, value_name = "SEVERITY", help = messages::CLI_SCAN_FAIL_ON, help_heading = messages::CLI_HEADING_OUTPUT)]
+    pub fail_on: Option<FailLevel>,
+
+    #[arg(long, value_name = "FILE", help = messages::CLI_SCAN_JSONL, help_heading = messages::CLI_HEADING_OUTPUT)]
+    pub jsonl: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub output: OutputArgs,
 
     #[arg(long, value_name = "FILE", help = messages::CLI_SCAN_RESUME, help_heading = messages::CLI_HEADING_OUTPUT)]
     pub resume: Option<PathBuf>,
@@ -183,6 +197,30 @@ pub struct ScanArgs {
     pub insecure: bool,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct RecheckArgs {
+    #[arg(value_name = "REPORT", help = messages::CLI_RECHECK_REPORT, help_heading = messages::CLI_HEADING_ARGUMENTS, display_order = 1)]
+    pub report: PathBuf,
+
+    #[command(flatten)]
+    pub output: OutputArgs,
+
+    #[arg(long, value_enum, value_name = "SEVERITY", help = messages::CLI_SCAN_FAIL_ON, help_heading = messages::CLI_HEADING_OUTPUT)]
+    pub fail_on: Option<FailLevel>,
+
+    #[arg(long, help = messages::CLI_RECHECK_FAIL_ON_NEW, help_heading = messages::CLI_HEADING_OUTPUT)]
+    pub fail_on_new: bool,
+
+    #[arg(long, help = messages::CLI_SCAN_OFFLINE)]
+    pub offline: bool,
+
+    #[arg(long, value_name = "PATH", help = messages::CLI_RULES_PATH)]
+    pub rules: Vec<PathBuf>,
+
+    #[arg(long, value_name = "IP[:PORT]", help = messages::CLI_RESOLVER)]
+    pub resolver: Option<String>,
+}
+
 impl ScanArgs {
     pub fn new(target: &str) -> Self {
         Self {
@@ -191,12 +229,7 @@ impl ScanArgs {
             profile: None,
             fail_on: None,
             jsonl: None,
-            json: None,
-            markdown: None,
-            html: None,
-            sarif: None,
-            csv: None,
-            output_dir: None,
+            output: OutputArgs::default(),
             resume: None,
             wordlist: None,
             subdomain_wordlist: None,

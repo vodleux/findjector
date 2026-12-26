@@ -5,11 +5,13 @@ use regex::{Captures, Regex};
 use serde::{Deserialize, Deserializer, Serialize};
 use url::{Position, Url};
 
+use crate::hash::fnv64;
 use crate::messages;
 
 pub const TEXT_LIMIT: usize = 300;
 pub const URL_LIMIT: usize = 2048;
 const FILE_COMPONENT_LIMIT: usize = 80;
+const FILE_COMPONENT_HEAD: usize = 60;
 const MASK_PREVIEW_CHARS: usize = 4;
 const GENERIC_TOKEN_MIN_CHARS: usize = 40;
 
@@ -405,7 +407,12 @@ fn is_sensitive_query_key(key: &str) -> bool {
 
 pub fn safe_file_component(input: &str) -> String {
     let mut output = String::new();
-    for ch in input.chars().take(FILE_COMPONENT_LIMIT) {
+    if input.chars().count() > FILE_COMPONENT_LIMIT {
+        let head: String = input.chars().take(FILE_COMPONENT_HEAD).collect();
+        let digest = fnv64(input.as_bytes());
+        return safe_file_component(&format!("{head}-{digest:016x}"));
+    }
+    for ch in input.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
             output.push(ch);
         } else {
@@ -635,7 +642,11 @@ mod tests {
     fn file_components_keep_safe_characters_only() {
         assert_eq!(safe_file_component("a-b_c.d"), "a-b_c.d");
         assert_eq!(safe_file_component("a b/c"), "a_b_c");
-        assert_eq!(safe_file_component(&"x".repeat(200)).len(), 80);
+        assert_eq!(safe_file_component(&"x".repeat(80)), "x".repeat(80));
+        let long = |last: &str| safe_file_component(&format!("{}{last}", "x".repeat(200)));
+        assert!(long("a").len() <= 80);
+        assert_ne!(long("a"), long("b"));
+        assert!(!long("/../").contains(['/', '\\']));
         assert_eq!(safe_file_component(".hidden."), "hidden");
     }
 

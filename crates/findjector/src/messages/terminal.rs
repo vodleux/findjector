@@ -3,6 +3,11 @@ pub const VIEW_SUBDOMAINS: &str = "Subdomains";
 pub const VIEW_HOSTS: &str = "Hosts";
 pub const VIEW_TECHNOLOGIES: &str = "Technologies";
 pub const VIEW_VULNERABILITIES: &str = "Vulnerabilities";
+pub const VIEW_RECHECK_NEW: &str = "New vulnerabilities";
+pub const VIEW_RECHECK_EXPLOITED: &str = "Now known to be exploited";
+pub const VIEW_RECHECK_GONE: &str = "No longer matched";
+pub const VIEW_RECHECK_END_OF_LIFE: &str = "Reached end of life";
+pub const RECHECK_NO_CHANGES: &str = "No changes since that scan.";
 pub const VIEW_EXPOSURES: &str = "Exposures";
 pub const VIEW_TAKEOVERS: &str = "Takeover candidates";
 pub const VIEW_POSTURE: &str = "Security posture";
@@ -87,6 +92,10 @@ pub const VIEW_POSSIBLE: &str = "possible";
 
 pub fn view_caption(target: &str, duration: &str) -> String {
     format!("{target} · {duration}")
+}
+
+pub fn recheck_caption(target: &str, scanned: &str, cves: usize) -> String {
+    format!("{target} · scanned {scanned} · {cves} potential CVEs now")
 }
 
 pub fn view_behind(services: &str) -> String {

@@ -566,6 +566,12 @@ pub fn render(report: &ScanReport) -> String {
             md(&report.finished_at)
         ),
     );
+    if let Some(rechecked) = &report.rechecked_at {
+        line(
+            &mut out,
+            &format!("- {}: {}", messages::REPORT_RECHECKED, md(rechecked)),
+        );
+    }
     line(
         &mut out,
         &format!(

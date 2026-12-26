@@ -11,11 +11,13 @@ use std::time::Duration;
 
 use findjector::cancel::Cancel;
 use findjector::cli::ScanArgs;
-use findjector::config::Settings;
+use findjector::config::{ReportOutputs, Settings};
+use findjector::fingerprint::rules;
 use findjector::intel::cache::{self, CacheStore};
 use findjector::net::dns::DnsResolver;
 use findjector::net::{ClientProfile, HttpClient, RedirectStop};
 use findjector::output::Console;
+use findjector::recheck::{RecheckPlan, run_recheck};
 use findjector::report::model::{ContentSource, ScanReport, SubdomainSource, TakeoverStatus};
 use findjector::report::{self, diff};
 use findjector::scan::run_scan;
@@ -124,7 +126,7 @@ async fn full_scan_against_hostile_fixture() {
     args.parallel_hosts = Some(3);
     args.max_requests = Some(600);
     args.max_minutes = Some(2);
-    args.output_dir = Some(work.join("reports"));
+    args.output.output_dir = Some(work.join("reports"));
     args.resume = Some(work.join("state.json"));
     let plan = settings.apply_scan_args(&args).unwrap();
     let console = Console::new(true);
@@ -478,6 +480,26 @@ async fn full_scan_against_hostile_fixture() {
     assert!(!html.to_ascii_lowercase().contains("<script"));
     let parsed = report::read_json(&reports.join(format!("{stem}.json"))).unwrap();
     assert!(diff::compare(&parsed, &parsed).is_empty());
+
+    let requests = fixture.journal.requests().len();
+    let rechecked = run_recheck(
+        &settings,
+        &RecheckPlan {
+            offline: true,
+            outputs: ReportOutputs::default(),
+        },
+        &rules::builtin().unwrap(),
+        &parsed,
+        &console,
+        &cancel,
+    )
+    .await;
+    assert!(rechecked.changes.is_empty(), "{:?}", rechecked.changes);
+    assert_eq!(
+        rechecked.report.summary.potential_cves,
+        report.summary.potential_cves
+    );
+    assert_eq!(fixture.journal.requests().len(), requests);
     let sarif: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(reports.join(format!("{stem}.sarif"))).unwrap(),
     )
