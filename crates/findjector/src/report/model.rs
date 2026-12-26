@@ -289,6 +289,13 @@ pub struct Technology {
     pub findings: Vec<CveFinding>,
 }
 
+impl Technology {
+    pub fn was_checked_for_cves(&self) -> bool {
+        !self.findings.is_empty()
+            || self.vulnerability_note.as_str() == crate::messages::NO_MATCHING_CVE_NOTE
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SignalRecord {
     #[serde(deserialize_with = "crate::sanitize::clean_string")]

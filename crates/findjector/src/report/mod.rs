@@ -7,6 +7,7 @@ pub mod model;
 pub mod sarif;
 pub mod view;
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 
@@ -14,6 +15,7 @@ use crate::cli::FailLevel;
 use crate::fsio;
 use crate::messages;
 use crate::output::Console;
+use crate::sanitize::SafeText;
 use crate::terminal;
 
 use model::{CveFinding, ScanReport, Severity, Summary, TakeoverStatus};
@@ -162,7 +164,13 @@ pub fn compute_summary(report: &ScanReport) -> Summary {
         live_hosts: report.hosts.len(),
         ..Summary::default()
     };
-    let mut edge = std::collections::BTreeSet::new();
+    let mut edge = BTreeSet::new();
+    let mut technologies = BTreeSet::new();
+    let mut versions = BTreeSet::new();
+    let mut end_of_life = BTreeSet::new();
+    let mut cves = BTreeSet::new();
+    let mut known_exploited = BTreeSet::new();
+    let mut public_exploit = BTreeSet::new();
     for host in &report.hosts {
         summary.content_records = summary.content_records.saturating_add(host.content.len());
         summary.exposures = summary.exposures.saturating_add(host.exposures.len());
@@ -178,25 +186,35 @@ pub fn compute_summary(report: &ScanReport) -> Summary {
                 edge.insert(tech.name.clone());
                 continue;
             }
-            summary.technologies = summary.technologies.saturating_add(1);
+            let release = (
+                tech.name.as_str(),
+                tech.version.as_ref().map(SafeText::as_str),
+            );
+            technologies.insert(release);
             if tech.version.is_some() {
-                summary.versions_identified = summary.versions_identified.saturating_add(1);
+                versions.insert(release);
             }
             if tech.lifecycle.as_ref().is_some_and(|life| life.end_of_life) {
-                summary.end_of_life_products = summary.end_of_life_products.saturating_add(1);
+                end_of_life.insert(release);
             }
             for finding in &tech.findings {
-                summary.potential_cves = summary.potential_cves.saturating_add(1);
+                let key = (finding.cve.as_str(), release);
+                cves.insert(key);
                 if finding.known_exploited.is_some() {
-                    summary.known_exploited_cves = summary.known_exploited_cves.saturating_add(1);
+                    known_exploited.insert(key);
                 }
                 if !finding.exploit_references.is_empty() {
-                    summary.cves_with_public_exploit =
-                        summary.cves_with_public_exploit.saturating_add(1);
+                    public_exploit.insert(key);
                 }
             }
         }
     }
+    summary.technologies = technologies.len();
+    summary.versions_identified = versions.len();
+    summary.end_of_life_products = end_of_life.len();
+    summary.potential_cves = cves.len();
+    summary.known_exploited_cves = known_exploited.len();
+    summary.cves_with_public_exploit = public_exploit.len();
     summary.edge_services = edge.into_iter().collect();
     summary
 }
@@ -394,6 +412,93 @@ mod tests {
         assert_eq!(report.summary.end_of_life_products, 1);
         assert_eq!(report.summary.exposures, 1);
         assert_eq!(report.summary.takeover_candidates, 1);
+    }
+
+    #[test]
+    fn terminal_and_html_order_findings_by_kev_then_epss_then_cvss() {
+        let mut report = fixtures::report();
+        let sample = report.hosts[0].technologies[0].findings[0].clone();
+        let finding = |id: &str, kev: bool, epss: f64, score: f64| {
+            let mut finding = sample.clone();
+            finding.cve = SafeText::from_trusted(id);
+            finding.summary = SafeText::from_trusted("summary");
+            if !kev {
+                finding.known_exploited = None;
+            }
+            finding.epss = Some(model::EpssScore {
+                score: epss,
+                percentile: epss,
+            });
+            finding.cvss.as_mut().unwrap().score = score;
+            finding
+        };
+        let mut second = report.hosts[0].technologies[0].clone();
+        second.name = "WordPress".to_owned();
+        report.hosts[0].technologies[0].findings = vec![
+            finding("CVE-2024-0002", true, 0.57, 9.8),
+            finding("CVE-2024-0004", false, 0.90, 5.0),
+        ];
+        second.findings = vec![
+            finding("CVE-2024-0001", true, 0.95, 8.1),
+            finding("CVE-2024-0003", false, 0.90, 7.5),
+            finding("CVE-2024-0005", false, 0.10, 10.0),
+        ];
+        report.hosts[0].technologies.push(second);
+        let positions = |text: &str| -> Vec<usize> {
+            (1..=5)
+                .map(|number| text.rfind(&format!("CVE-2024-000{number}")).unwrap())
+                .collect()
+        };
+        let terminal = view::render(&report, 160, false).join("\n");
+        assert!(positions(&terminal).is_sorted());
+        assert!(positions(&html::render(&report)).is_sorted());
+    }
+
+    #[test]
+    fn software_that_was_not_matched_is_not_shown_as_free_of_cves() {
+        let mut report = fixtures::report();
+        report.hosts[0].technologies[0].findings.clear();
+        let row = |report: &ScanReport| {
+            view::render(report, 160, false)
+                .into_iter()
+                .find(|line| line.contains("PHP") && line.contains("7.4.3"))
+                .unwrap()
+        };
+        assert!(row(&report).contains("not checked"));
+        report.hosts[0].technologies[0].vulnerability_note =
+            SafeText::from_trusted(messages::NO_MATCHING_CVE_NOTE);
+        let checked = row(&report);
+        assert!(!checked.contains("not checked"));
+        assert!(checked.contains(" 0 "));
+    }
+
+    #[test]
+    fn refresh_progress_names_each_source() {
+        assert_eq!(
+            messages::refreshing_intel(&["kev", "epss"], 0, 2, 0),
+            "refreshing missing or outdated data: kev, epss, osv (2)"
+        );
+    }
+
+    #[test]
+    fn summary_counts_the_same_release_on_several_hosts_once() {
+        let mut report = fixtures::report();
+        let mut second = report.hosts[0].clone();
+        second.origin = SafeText::from_trusted("http://www.target.test/");
+        let mut third = second.clone();
+        third.technologies[0].version = Some(SafeText::from_trusted("7.4.4"));
+        report.hosts.push(second);
+        let twice = compute_summary(&report);
+        assert_eq!(twice.live_hosts, 2);
+        assert_eq!(twice.technologies, 1);
+        assert_eq!(twice.versions_identified, 1);
+        assert_eq!(twice.end_of_life_products, 1);
+        assert_eq!(twice.potential_cves, 1);
+        assert_eq!(twice.known_exploited_cves, 1);
+        assert_eq!(twice.cves_with_public_exploit, 1);
+        assert_eq!(twice.exposures, 2);
+        report.hosts.push(third);
+        assert_eq!(compute_summary(&report).potential_cves, 2);
     }
 
     #[test]

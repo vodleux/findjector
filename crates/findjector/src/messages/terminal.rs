@@ -78,6 +78,7 @@ pub const VIEW_DETAILS_HINT: &str = "click a host to expand its full record";
 
 pub const VIEW_NONE: &str = "—";
 pub const VIEW_UNKNOWN: &str = "unknown";
+pub const VIEW_NOT_CHECKED: &str = "not checked";
 pub const VIEW_END_OF_LIFE: &str = "end of life";
 pub const VIEW_CURRENT: &str = "current";
 pub const VIEW_YES: &str = "yes";

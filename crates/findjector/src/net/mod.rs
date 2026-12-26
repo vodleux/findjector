@@ -22,7 +22,7 @@ use crate::sanitize;
 use crate::scope::{AddressDenied, AddressPolicy, Scope};
 
 use self::decode::{ContentCoding, decode_body, parse_content_coding};
-use self::dns::{DnsError, DnsResolver};
+use self::dns::{ConnectionCache, DnsError, DnsResolver};
 use self::throttle::{Outcome, Throttle};
 
 const ERROR_DETAIL_LIMIT: usize = 200;
@@ -207,6 +207,7 @@ pub struct ClientProfile {
 struct GuardedResolver {
     resolver: Arc<DnsResolver>,
     policy: Arc<AddressPolicy>,
+    cache: Arc<ConnectionCache>,
 }
 
 type BoxedError = Box<dyn Error + Send + Sync>;
@@ -215,14 +216,23 @@ impl Resolve for GuardedResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let resolver = Arc::clone(&self.resolver);
         let policy = Arc::clone(&self.policy);
+        let cache = Arc::clone(&self.cache);
         Box::pin(async move {
-            let resolution = resolver
-                .resolve(name.as_str())
-                .await
-                .map_err(|error| Box::new(error) as BoxedError)?;
+            let host = name.as_str();
+            let addresses = match cache.get(host, Instant::now()) {
+                Some(addresses) => addresses,
+                None => {
+                    let resolution = resolver
+                        .resolve(host)
+                        .await
+                        .map_err(|error| Box::new(error) as BoxedError)?;
+                    cache.store(host, &resolution.addresses, Instant::now());
+                    resolution.addresses
+                }
+            };
             let mut allowed: Vec<SocketAddr> = Vec::new();
             let mut last_denied: Option<AddressDenied> = None;
-            for address in resolution.addresses {
+            for address in addresses {
                 match policy.check(address) {
                     Ok(()) => allowed.push(SocketAddr::new(address, 0)),
                     Err(denied) => last_denied = Some(denied),
@@ -257,6 +267,7 @@ impl HttpClient {
         let guarded = GuardedResolver {
             resolver,
             policy: Arc::clone(&policy),
+            cache: Arc::new(ConnectionCache::default()),
         };
         let inner = reqwest::Client::builder()
             .user_agent(profile.user_agent)

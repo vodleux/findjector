@@ -1,4 +1,5 @@
 use crate::intel::nvd::is_valid_cve_id;
+use crate::intel::store::finding_priority;
 use crate::messages;
 use crate::sanitize::SafeText;
 use crate::terminal::{Cell, Column, Table, Tone};
@@ -225,7 +226,7 @@ fn finding_details(finding: &CveFinding) -> Vec<String> {
 }
 
 fn findings(host: &HostReport) -> Option<Table> {
-    let rows: Vec<(&Technology, &CveFinding)> = host
+    let mut rows: Vec<(&Technology, &CveFinding)> = host
         .technologies
         .iter()
         .flat_map(|tech| tech.findings.iter().map(move |finding| (tech, finding)))
@@ -233,6 +234,7 @@ fn findings(host: &HostReport) -> Option<Table> {
     if rows.is_empty() {
         return None;
     }
+    rows.sort_by(|(_, left), (_, right)| finding_priority(left, right));
     let mut table = Table::new(
         messages::REPORT_CVE_FINDINGS,
         vec![

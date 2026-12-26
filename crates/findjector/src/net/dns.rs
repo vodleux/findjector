@@ -1,7 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
@@ -12,6 +13,8 @@ use crate::messages;
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const QUERY_ATTEMPTS: usize = 2;
+const CONNECTION_CACHE_LIFETIME: Duration = Duration::from_secs(60);
+const MAX_CACHED_CONNECTION_HOSTS: usize = 4_096;
 const MAX_ADDRESSES: usize = 16;
 const MAX_CNAME_CHAIN: usize = 8;
 const MAX_RELATED_NAMES: usize = 256;
@@ -57,6 +60,47 @@ impl std::error::Error for DnsError {}
 pub struct Resolution {
     pub addresses: Vec<IpAddr>,
     pub cname_chain: Vec<String>,
+}
+
+pub struct ConnectionCache {
+    lifetime: Duration,
+    capacity: usize,
+    entries: Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>,
+}
+
+impl Default for ConnectionCache {
+    fn default() -> Self {
+        Self::new(CONNECTION_CACHE_LIFETIME, MAX_CACHED_CONNECTION_HOSTS)
+    }
+}
+
+impl ConnectionCache {
+    fn new(lifetime: Duration, capacity: usize) -> Self {
+        Self {
+            lifetime,
+            capacity,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn get(&self, host: &str, now: Instant) -> Option<Vec<IpAddr>> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries
+            .get(host)
+            .filter(|(stored, _)| now.saturating_duration_since(*stored) < self.lifetime)
+            .map(|(_, addresses)| addresses.clone())
+    }
+
+    pub fn store(&self, host: &str, addresses: &[IpAddr], now: Instant) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries.len() >= self.capacity && !entries.contains_key(host) {
+            entries.retain(|_, (stored, _)| now.saturating_duration_since(*stored) < self.lifetime);
+            if entries.len() >= self.capacity {
+                return;
+            }
+        }
+        entries.insert(host.to_owned(), (now, addresses.to_vec()));
+    }
 }
 
 pub struct DnsResolver {
@@ -283,6 +327,25 @@ fn push_alias(resolution: &mut Resolution, alias: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_cache_expires_and_stays_bounded() {
+        let cache = ConnectionCache::new(Duration::from_secs(60), 2);
+        let start = Instant::now();
+        let later = start + Duration::from_secs(59);
+        let expired = start + Duration::from_secs(60);
+        let address: IpAddr = "192.0.2.1".parse().unwrap();
+        cache.store("a.test", &[address], start);
+        assert_eq!(cache.get("a.test", later), Some(vec![address]));
+        assert_eq!(cache.get("b.test", later), None);
+        assert_eq!(cache.get("a.test", expired), None);
+        cache.store("b.test", &[address], later);
+        cache.store("c.test", &[address], later);
+        assert_eq!(cache.get("c.test", later), None);
+        cache.store("c.test", &[address], expired);
+        assert_eq!(cache.get("c.test", expired), Some(vec![address]));
+        assert_eq!(cache.get("b.test", expired), Some(vec![address]));
+    }
 
     #[test]
     fn spf_and_dmarc_records_yield_host_names() {

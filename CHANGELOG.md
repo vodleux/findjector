@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.1 (2026-12-23)
+
+### Fixed
+- The vulnerability table in the terminal summary and both CVE tables in the HTML report now follow the documented order: CISA KEV, then EPSS, then CVSS. EPSS was ignored in the summary table, and the detailed HTML table was grouped by technology.
+- Overview counts for technologies, versions, CVEs, CISA KEV entries, public exploits and end-of-life products count the same release once when it runs on several hosts, so they match the tables below them.
+- Resolved addresses are reused for new connections for 60 seconds. Targets defined in `/etc/hosts` caused a DNS query for every connection, and a slow or silent DNS server could stall the scan.
+- SARIF rules for advisories without a CVE link to osv.dev instead of a missing NVD page, and findings without a CVSS score no longer report a score of 0.0.
+- The progress line for intel downloads names each source separately instead of counting OSV packages as NVD products.
+- A scan on a machine that never ran `findjector update` matched CVEs without CISA KEV, EPSS and Exploit-DB data. The scan now downloads them.
+- The technology table shows "not checked" instead of 0 CVEs for software that was not matched against CVE data, such as WordPress plugins and themes or products without a usable version.
+- Failed intel downloads during a scan are shown as warnings instead of being recorded only in the report, and stale-data warnings consider only the data the scan used.
+
+### Changed
+- Intel data is refreshed daily. `findjector update` used to skip data up to 7, 14 or 30 days old; it now downloads everything older than 20 hours, so a daily job never skips a day. Scans refresh CISA KEV, EPSS, Exploit-DB and the NVD, OSV and lifecycle records of the software they detect under the same rule, and fall back to the cached copy when a source does not answer.
+
 ## 0.1.0 (2026-12-12)
 
 First release of the Rust rewrite, dual-licensed under MIT or Apache-2.0.

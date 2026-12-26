@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+use crate::intel::nvd::is_valid_cve_id;
 use crate::messages;
 use crate::sanitize::SafeText;
 
-use super::model::{ScanReport, Severity, TakeoverStatus};
+use super::model::{CveFinding, ScanReport, Severity, TakeoverStatus};
 
 const SARIF_SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 
@@ -19,6 +20,37 @@ fn level_for_severity(severity: Severity) -> &'static str {
 
 fn location(uri: &str) -> Value {
     json!([{ "physicalLocation": { "artifactLocation": { "uri": uri } } }])
+}
+
+fn help_uri(id: &str) -> Option<String> {
+    if is_valid_cve_id(id) {
+        return Some(format!("https://nvd.nist.gov/vuln/detail/{id}"));
+    }
+    let safe = !id.is_empty()
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':'));
+    safe.then(|| format!("https://osv.dev/vulnerability/{id}"))
+}
+
+fn vulnerability_rule(finding: &CveFinding) -> Value {
+    let id = finding.cve.as_str();
+    let mut rule = serde_json::Map::new();
+    rule.insert("id".to_owned(), json!(id));
+    rule.insert(
+        "shortDescription".to_owned(),
+        json!({ "text": finding.summary.as_str() }),
+    );
+    if let Some(uri) = help_uri(id) {
+        rule.insert("helpUri".to_owned(), json!(uri));
+    }
+    if let Some(cvss) = &finding.cvss {
+        rule.insert(
+            "properties".to_owned(),
+            json!({ "security-severity": format!("{:.1}", cvss.score) }),
+        );
+    }
+    Value::Object(rule)
 }
 
 pub fn build(report: &ScanReport) -> Value {
@@ -55,14 +87,9 @@ pub fn build(report: &ScanReport) -> Value {
                 } else {
                     "note"
                 };
-                rules.entry(id.to_owned()).or_insert_with(|| {
-                    json!({
-                        "id": id,
-                        "shortDescription": { "text": finding.summary.as_str() },
-                        "helpUri": format!("https://nvd.nist.gov/vuln/detail/{id}"),
-                        "properties": { "security-severity": format!("{score:.1}") },
-                    })
-                });
+                rules
+                    .entry(id.to_owned())
+                    .or_insert_with(|| vulnerability_rule(finding));
                 results.push(json!({
                     "ruleId": id,
                     "level": level,
@@ -72,7 +99,7 @@ pub fn build(report: &ScanReport) -> Value {
                         "product": technology.product,
                         "version": version,
                         "confidence": technology.confidence,
-                        "cvss": score,
+                        "cvss": finding.cvss.as_ref().map(|cvss| cvss.score),
                         "epss": finding.epss.as_ref().map(|epss| epss.score),
                         "knownExploited": finding.known_exploited.is_some(),
                         "exploitReferences": finding.exploit_references.iter().map(|reference| reference.edb_id).collect::<Vec<_>>(),
@@ -184,5 +211,34 @@ mod tests {
         for id in ids {
             assert!(rule_ids.contains(&id), "{id}");
         }
+    }
+
+    #[test]
+    fn advisories_without_a_cve_or_a_score_are_not_misreported() {
+        let mut report = fixtures::report();
+        let finding = &mut report.hosts[0].technologies[0].findings[0];
+        finding.cve = SafeText::from_trusted("GHSA-xxxx-yyyy-zzzz");
+        finding.cvss = None;
+        let value = build(&report);
+        let run = &value["runs"][0];
+        let rule = run["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["id"] == "GHSA-xxxx-yyyy-zzzz")
+            .unwrap();
+        assert_eq!(
+            rule["helpUri"],
+            "https://osv.dev/vulnerability/GHSA-xxxx-yyyy-zzzz"
+        );
+        assert!(rule.get("properties").is_none());
+        let result = run["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|result| result["ruleId"] == "GHSA-xxxx-yyyy-zzzz")
+            .unwrap();
+        assert!(result["properties"]["cvss"].is_null());
+        assert_eq!(help_uri("GHSA x/../y"), None);
     }
 }

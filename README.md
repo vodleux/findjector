@@ -27,9 +27,9 @@ It is a single self-contained binary written in Rust, statically linked on Linux
 Every release ships static Linux binaries (x86_64 and aarch64, musl) and macOS binaries (Intel and Apple silicon) with SHA-256 checksums, a CycloneDX SBOM and Sigstore build provenance. Verify a download before running it:
 
 ```sh
-gh attestation verify findjector-v0.1.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify findjector-v0.1.1-x86_64-unknown-linux-musl.tar.gz \
   --repo vodleux/findjector \
-  --source-ref refs/tags/v0.1.0 \
+  --source-ref refs/tags/v0.1.1 \
   --signer-workflow vodleux/findjector/.github/workflows/release.yml
 ```
 
@@ -54,7 +54,9 @@ findjector update
 findjector scan example.com -o reports/
 ```
 
-`update` downloads the intel cache (CISA KEV, EPSS, Exploit-DB, endoflife.date, and NVD and OSV records for every product Findjector can fingerprint). A scan also fetches any missing NVD, OSV or lifecycle data on demand unless you pass `--offline`.
+`update` downloads the intel cache (CISA KEV, EPSS, Exploit-DB, endoflife.date, and NVD and OSV records for every product Findjector can fingerprint). Data older than 20 hours is downloaded again; `--force` ignores the age.
+
+New CVEs do not need a new Findjector release. When a scan detects software with a known version, it refreshes CISA KEV, EPSS, Exploit-DB and the records for that software under the same rule, so running `update` first is optional. `--offline` uses only the local cache.
 
 Without an NVD API key, NVD allows about five requests every 30 seconds, so the first full update takes a few minutes. With a free key it is much faster:
 

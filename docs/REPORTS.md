@@ -27,7 +27,7 @@ Top level:
 Subdomain `sources` say how a name was found: `target`, `crt_sh`, `cert_spotter`, `archive` (Wayback Machine), `dns` (NS, MX, SOA, SPF, DMARC or SRV records), `cname` (another record's CNAME chain), `certificate` (a TLS certificate seen during the scan), `http` (referenced by a scanned page, script, header or redirect), `permutation` and `wordlist`. Names that only come from `permutation` or `wordlist` are dropped when they match a wildcard; names from `http`, `certificate`, `permutation` or `wordlist` are dropped when they do not resolve.
 | `hosts` | One entry per live origin |
 | `notes` | Warnings and information from every stage |
-| `summary` | Counts and edge services |
+| `summary` | Counts and edge services. Technologies, versions, CVEs and end-of-life products are counted once per product version, however many hosts run it; paths, posture findings and exposures are counted per host |
 
 Each host contains `content` (URL, status, kind, length, sources, reason for keeping it), `technologies`, `exposures`, `posture` (check, title, severity, URL, evidence), `tls` (subject, issuer, certificate names, validity dates, days remaining), `favicon_hash` (the Shodan `http.favicon.hash` value), `javascript` (endpoints, published source maps, masked secrets) and request statistics.
 

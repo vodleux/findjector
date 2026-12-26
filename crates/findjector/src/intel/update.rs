@@ -18,6 +18,7 @@ use crate::intel::osv::{self, OsvResponse};
 use crate::messages;
 use crate::net::dns::DnsResolver;
 use crate::net::{ClientProfile, HttpClient, NetError};
+use crate::report::model::Note;
 use crate::scope::{AddressPolicy, Scope};
 
 const NVD_PAGE: usize = 2000;
@@ -273,6 +274,7 @@ async fn nvd_page(
     client: &HttpClient,
     url: &Url,
     api_key: Option<&Secret>,
+    retries: usize,
 ) -> Result<NvdResponse, NetError> {
     let mut attempt = 0_usize;
     loop {
@@ -293,7 +295,7 @@ async fn nvd_page(
                 }
                 return serde_json::from_slice(&response.body).map_err(|error| parse_error(&error));
             }
-            403 | 429 | 503 if attempt < NVD_RETRIES => {
+            403 | 429 | 503 if attempt < retries => {
                 attempt = attempt.saturating_add(1);
                 client.pause(NVD_BACKOFF).await?;
             }
@@ -308,6 +310,7 @@ pub async fn update_nvd_product(
     store: &CacheStore,
     vendor: &str,
     product: &str,
+    retries: usize,
 ) -> Result<usize, NetError> {
     let pause = if settings.nvd_api_key.is_some() {
         NVD_PAUSE_WITH_KEY
@@ -319,7 +322,7 @@ pub async fn update_nvd_product(
     let mut expected = 0_usize;
     for _ in 0..NVD_MAX_PAGES {
         let url = nvd_page_url(&settings.sources.nvd, vendor, product, start);
-        let page = nvd_page(client, &url, settings.nvd_api_key.as_ref()).await?;
+        let page = nvd_page(client, &url, settings.nvd_api_key.as_ref(), retries).await?;
         let received = page.vulnerabilities.len();
         expected = page.total_results;
         collected.extend(page.vulnerabilities);
@@ -418,11 +421,9 @@ pub async fn run_update(
     };
     for source in &options.sources {
         let name = source.name();
-        let stale_after = cache::stale_threshold(name);
-        let fresh = !store.snapshot(name, stale_after).stale;
         match source {
             Source::Kev | Source::Epss | Source::ExploitDb => {
-                if fresh && !options.force {
+                if !options.force && !store.needs_refresh(name) {
                     report(messages::update_source_fresh(name), false, &mut lines);
                     continue;
                 }
@@ -478,7 +479,16 @@ pub async fn run_update(
                         vendor,
                         product,
                     ));
-                    match update_nvd_product(&client, settings, &store, vendor, product).await {
+                    match update_nvd_product(
+                        &client,
+                        settings,
+                        &store,
+                        vendor,
+                        product,
+                        NVD_RETRIES,
+                    )
+                    .await
+                    {
                         Ok(found) => total = total.saturating_add(found),
                         Err(error) => report(
                             messages::update_source_failed(
@@ -529,65 +539,141 @@ pub async fn run_update(
     })
 }
 
-pub async fn fetch_missing(
-    settings: &Settings,
-    store_root: &std::path::Path,
-    nvd_products: &[(String, String)],
-    osv_packages: &[(String, String)],
-    eol_slugs: &[String],
-    cancel: &Cancel,
-) -> Vec<String> {
-    let mut notes = Vec::new();
-    if nvd_products.is_empty() && eol_slugs.is_empty() && osv_packages.is_empty() {
-        return notes;
+#[derive(Debug, Default)]
+pub struct RefreshPlan {
+    pub feeds: Vec<Source>,
+    pub nvd_products: Vec<(String, String)>,
+    pub osv_packages: Vec<(String, String)>,
+    pub eol_slugs: Vec<String>,
+}
+
+impl RefreshPlan {
+    pub fn is_empty(&self) -> bool {
+        self.feeds.is_empty()
+            && self.nvd_products.is_empty()
+            && self.osv_packages.is_empty()
+            && self.eol_slugs.is_empty()
     }
-    let store = match CacheStore::open(store_root.to_path_buf()) {
+}
+
+fn refresh_failed(source: &str, error: &NetError) -> Note {
+    Note::warning(
+        "intel",
+        &messages::update_source_failed(source, &error.to_string()),
+    )
+}
+
+async fn refresh_feeds(
+    client: &HttpClient,
+    settings: &Settings,
+    store: &mut CacheStore,
+    feeds: &[Source],
+    cancel: &Cancel,
+) -> Vec<Note> {
+    let mut notes = Vec::new();
+    for feed in feeds {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let result = match feed {
+            Source::Kev => update_kev(client, settings, store).await,
+            Source::Epss => update_epss(client, settings, store).await,
+            Source::ExploitDb => update_exploitdb(client, settings, store).await,
+            Source::Eol | Source::Nvd | Source::Osv => continue,
+        };
+        notes.push(match result {
+            Ok(count) => Note::info("intel", &messages::update_source_ok(feed.name(), count)),
+            Err(error) => refresh_failed(feed.name(), &error),
+        });
+    }
+    notes
+}
+
+async fn refresh_nvd(
+    client: &HttpClient,
+    settings: &Settings,
+    store: &CacheStore,
+    products: &[(String, String)],
+    cancel: &Cancel,
+) -> Vec<Note> {
+    let mut notes = Vec::new();
+    let mut source_failed = false;
+    for (vendor, product) in products {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let cached = store.has_file("nvd", &cache::nvd_file_name(vendor, product));
+        if cached && source_failed {
+            continue;
+        }
+        let retries = if cached { 0 } else { NVD_RETRIES };
+        match update_nvd_product(client, settings, store, vendor, product, retries).await {
+            Ok(_) => notes.push(Note::info(
+                "intel",
+                &messages::nvd_fetched_on_demand(vendor, product),
+            )),
+            Err(error) => {
+                source_failed = true;
+                notes.push(refresh_failed(&format!("nvd/{vendor}:{product}"), &error));
+            }
+        }
+    }
+    notes
+}
+
+pub async fn refresh_for_scan(
+    settings: &Settings,
+    plan: &RefreshPlan,
+    cancel: &Cancel,
+) -> Vec<Note> {
+    let mut store = match CacheStore::open(settings.cache_dir.clone()) {
         Ok(store) => store,
         Err(error) => {
-            notes.push(messages::intel_cache_unreadable(&error.to_string()));
-            return notes;
+            return vec![Note::warning(
+                "intel",
+                &messages::intel_cache_unreadable(&error.to_string()),
+            )];
         }
     };
     let client = match source_client(settings) {
         Ok(client) => client.with_cancel(cancel.clone()),
-        Err(error) => {
-            notes.push(error.to_string());
-            return notes;
-        }
+        Err(error) => return vec![Note::warning("intel", &error.to_string())],
     };
-    for slug in eol_slugs {
+    let mut notes = refresh_feeds(&client, settings, &mut store, &plan.feeds, cancel).await;
+    for slug in &plan.eol_slugs {
         if cancel.is_cancelled() {
             return notes;
         }
         if let Err(error) = update_eol_slug(&client, settings, &store, slug).await {
-            notes.push(messages::update_source_failed(
-                &format!("eol/{slug}"),
-                &error.to_string(),
-            ));
+            notes.push(refresh_failed(&format!("eol/{slug}"), &error));
         }
     }
-    for (vendor, product) in nvd_products {
+    notes.extend(refresh_nvd(&client, settings, &store, &plan.nvd_products, cancel).await);
+    for (ecosystem, package) in &plan.osv_packages {
         if cancel.is_cancelled() {
             return notes;
         }
-        match update_nvd_product(&client, settings, &store, vendor, product).await {
-            Ok(_) => notes.push(messages::nvd_fetched_on_demand(vendor, product)),
-            Err(error) => notes.push(messages::update_source_failed(
-                &format!("nvd/{vendor}:{product}"),
-                &error.to_string(),
-            )),
-        }
+        notes.push(
+            match update_osv_package(&client, settings, &store, ecosystem, package).await {
+                Ok(_) => Note::info(
+                    "intel",
+                    &messages::osv_fetched_on_demand(ecosystem, package),
+                ),
+                Err(error) => refresh_failed(&format!("osv/{ecosystem}:{package}"), &error),
+            },
+        );
     }
-    for (ecosystem, package) in osv_packages {
-        if cancel.is_cancelled() {
-            return notes;
-        }
-        match update_osv_package(&client, settings, &store, ecosystem, package).await {
-            Ok(_) => notes.push(messages::osv_fetched_on_demand(ecosystem, package)),
-            Err(error) => notes.push(messages::update_source_failed(
-                &format!("osv/{ecosystem}:{package}"),
-                &error.to_string(),
-            )),
+    for (name, requested) in [
+        ("eol", !plan.eol_slugs.is_empty()),
+        ("nvd", !plan.nvd_products.is_empty()),
+        ("osv", !plan.osv_packages.is_empty()),
+    ] {
+        let files = store.file_count(name);
+        if requested
+            && files > 0
+            && let Err(error) = store.record_source(name, files)
+        {
+            notes.push(refresh_failed(name, &io_error(&error)));
         }
     }
     notes
@@ -597,6 +683,7 @@ pub async fn fetch_missing(
 mod tests {
     use super::*;
     use crate::fingerprint::rules;
+    use crate::report::model::NoteLevel;
 
     #[test]
     fn nvd_query_escapes_cpe_characters() {
@@ -630,5 +717,109 @@ mod tests {
         }
         assert_eq!(Source::parse("NVD"), Some(Source::Nvd));
         assert!(Source::parse("other").is_none());
+    }
+
+    async fn serve(
+        routes: Vec<(&'static str, u16, Vec<u8>)>,
+    ) -> (Url, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = vec![0_u8; 8_192];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                log.lock().unwrap().push(path.clone());
+                let (status, body) = routes
+                    .iter()
+                    .find(|(prefix, _, _)| path.starts_with(prefix))
+                    .map_or((404, Vec::new()), |(_, status, body)| {
+                        (*status, body.clone())
+                    });
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+        (base, seen)
+    }
+
+    fn local_settings(base: &Url) -> Settings {
+        let mut settings = Settings::load(None).unwrap();
+        settings.cache_dir =
+            std::env::temp_dir().join(format!("findjector-refresh-{}", fastrand::u64(..)));
+        settings.nvd_api_key = Secret::new("test");
+        settings.sources.allow_local = true;
+        settings.sources.kev = base.join("kev").unwrap();
+        settings.sources.nvd = base.join("nvd").unwrap();
+        settings
+    }
+
+    #[tokio::test]
+    async fn a_scan_downloads_the_feeds_it_needs() {
+        let kev = br#"{"vulnerabilities":[{"cveID":"CVE-2024-4577","dateAdded":"2024-06-12"}]}"#;
+        let nvd = br#"{"totalResults":0,"vulnerabilities":[]}"#;
+        let (base, _) = serve(vec![
+            ("/kev", 200, kev.to_vec()),
+            ("/nvd", 200, nvd.to_vec()),
+        ])
+        .await;
+        let settings = local_settings(&base);
+        let plan = RefreshPlan {
+            feeds: vec![Source::Kev],
+            nvd_products: vec![("php".to_owned(), "php".to_owned())],
+            ..RefreshPlan::default()
+        };
+        let notes = refresh_for_scan(&settings, &plan, &Cancel::new()).await;
+        assert!(
+            notes.iter().all(|note| note.level == NoteLevel::Info),
+            "{notes:?}"
+        );
+        let store = CacheStore::open(settings.cache_dir.clone()).unwrap();
+        assert!(!store.needs_refresh("kev"));
+        assert!(!store.needs_refresh("nvd"));
+        assert!(store.is_fresh("nvd", &cache::nvd_file_name("php", "php")));
+        let _ = std::fs::remove_dir_all(settings.cache_dir);
+    }
+
+    #[tokio::test]
+    async fn a_failing_source_keeps_the_cache_and_is_reported_once() {
+        let (base, seen) = serve(vec![("/nvd", 503, Vec::new())]).await;
+        let settings = local_settings(&base);
+        let store = CacheStore::open(settings.cache_dir.clone()).unwrap();
+        let products = vec![
+            ("php".to_owned(), "php".to_owned()),
+            ("f5".to_owned(), "nginx".to_owned()),
+        ];
+        for (vendor, product) in &products {
+            store
+                .write_file("nvd", &cache::nvd_file_name(vendor, product), b"cached")
+                .unwrap();
+        }
+        let plan = RefreshPlan {
+            nvd_products: products,
+            ..RefreshPlan::default()
+        };
+        let notes = refresh_for_scan(&settings, &plan, &Cancel::new()).await;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, NoteLevel::Warning);
+        let requests = seen.lock().unwrap().clone();
+        assert!(!requests.is_empty());
+        assert!(
+            requests.iter().all(|path| !path.contains("nginx")),
+            "{requests:?}"
+        );
+        assert_eq!(
+            store.read_source("nvd", "php__php.json").unwrap(),
+            b"cached"
+        );
+        let _ = std::fs::remove_dir_all(settings.cache_dir);
     }
 }

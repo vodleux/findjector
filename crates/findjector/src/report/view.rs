@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
 use crate::intel::nvd::is_valid_cve_id;
+use crate::intel::store::finding_priority;
 use crate::messages;
 use crate::terminal::{Cell, Column, Table, Tone};
 
@@ -443,6 +444,7 @@ struct TechnologyGroup<'a> {
     hosts: BTreeSet<String>,
     cves: BTreeSet<&'a str>,
     kev: BTreeSet<&'a str>,
+    checked: bool,
 }
 
 fn technologies(report: &ScanReport, full: bool) -> Option<Table> {
@@ -462,7 +464,9 @@ fn technologies(report: &ScanReport, full: bool) -> Option<Table> {
                     hosts: BTreeSet::new(),
                     cves: BTreeSet::new(),
                     kev: BTreeSet::new(),
+                    checked: false,
                 });
+            group.checked |= technology.was_checked_for_cves();
             group.hosts.insert(host.host.as_str().to_owned());
             for finding in &technology.findings {
                 group.cves.insert(finding.cve.as_str());
@@ -503,7 +507,9 @@ fn technologies(report: &ScanReport, full: bool) -> Option<Table> {
         } else {
             Cell::new(version, Tone::Accent)
         };
-        let cves = if group.kev.is_empty() {
+        let cves = if !group.checked {
+            Cell::dim(messages::VIEW_NOT_CHECKED)
+        } else if group.kev.is_empty() {
             count_cell(group.cves.len(), Tone::Bad)
         } else {
             Cell::new(
@@ -584,17 +590,8 @@ fn vulnerabilities(report: &ScanReport, full: bool) -> Option<Table> {
         return None;
     }
     let mut ordered: Vec<&(&CveFinding, String, BTreeSet<String>)> = rows.values().collect();
-    ordered.sort_by(|(left, _, _), (right, _, _)| {
-        right
-            .known_exploited
-            .is_some()
-            .cmp(&left.known_exploited.is_some())
-            .then_with(|| {
-                let left_score = left.cvss.as_ref().map_or(0.0, |cvss| cvss.score);
-                let right_score = right.cvss.as_ref().map_or(0.0, |cvss| cvss.score);
-                right_score.total_cmp(&left_score)
-            })
-            .then_with(|| left.cve.as_str().cmp(right.cve.as_str()))
+    ordered.sort_by(|(left, left_product, _), (right, right_product, _)| {
+        finding_priority(left, right).then_with(|| left_product.cmp(right_product))
     });
     let mut table = Table::new(
         messages::VIEW_VULNERABILITIES,

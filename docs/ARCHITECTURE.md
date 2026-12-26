@@ -72,7 +72,7 @@ Versions from all signals are reconciled. A shorter version that is a prefix of 
 
 `findjector update` stores feeds under the cache directory (`~/.cache/findjector` by default) with owner-only permissions:
 
-| Source | File | Considered stale after |
+| Source | File | Warns when older than |
 | --- | --- | --- |
 | NVD (per `vendor:product`, tracked per file) | `nvd/<vendor>__<product>.json` | 14 days |
 | CISA KEV | `kev/catalog.json` | 7 days |
@@ -80,6 +80,8 @@ Versions from all signals are reconciled. A shorter version that is a prefix of 
 | Exploit-DB | `exploitdb/files_exploits.csv` | 30 days |
 | endoflife.date (tracked per file) | `eol/<slug>.json` | 30 days |
 | OSV (per `ecosystem:package`, tracked per file) | `osv/<ecosystem>__<package>.json` | 7 days |
+
+`findjector update` and online scans download data again when it is older than 20 hours. A scan limits this to the feeds and to the products it detected with a usable version. When NVD does not answer, the cached records are kept, the remaining cached products are not retried and the report carries a warning. The last column is the age at which a report warns that findings may be incomplete, which happens with `--offline` or when a source stays unreachable.
 
 NVD is queried with `virtualMatchString=cpe:2.3:a:<vendor>:<product>`. Matching walks every configuration. A record matches only if a vulnerable CPE entry for the same vendor and product either lists the exact version (and any range given with it) or has at least one range bound that contains it; entries with no bounds are skipped. Each configuration is then evaluated with its node and configuration operators as three-valued logic: entries for the detected product are true or false, entries for other products are unknown and become conditions, and negated nodes turn their conditions into "not" conditions. A configuration that evaluates to false is dropped, and an unconditional configuration is preferred over a conditional one.
 

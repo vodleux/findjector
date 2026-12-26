@@ -136,10 +136,27 @@ impl IntelStore {
     }
 
     pub fn source_status(&self) -> Vec<IntelSourceStatus> {
+        let used = BTreeMap::from([
+            ("nvd", lock(&self.nvd).keys().cloned().collect()),
+            ("osv", lock(&self.osv).keys().cloned().collect()),
+            (
+                "eol",
+                lock(&self.eol)
+                    .keys()
+                    .map(|slug| cache::eol_file_name(slug))
+                    .collect(),
+            ),
+        ]);
         self.cache
             .as_ref()
-            .map(CacheStore::status_rows)
+            .map(|cache| cache.status_rows(&used))
             .unwrap_or_default()
+    }
+
+    pub fn needs_refresh(&self, source: &str) -> bool {
+        self.cache
+            .as_ref()
+            .is_some_and(|cache| cache.needs_refresh(source))
     }
 
     pub fn has_fresh_nvd(&self, vendor: &str, product: &str) -> bool {
@@ -529,22 +546,24 @@ fn score(value: Option<f64>) -> f64 {
     value.unwrap_or(0.0)
 }
 
+pub fn finding_priority(left: &CveFinding, right: &CveFinding) -> std::cmp::Ordering {
+    right
+        .known_exploited
+        .is_some()
+        .cmp(&left.known_exploited.is_some())
+        .then_with(|| {
+            score(right.epss.as_ref().map(|value| value.score))
+                .total_cmp(&score(left.epss.as_ref().map(|value| value.score)))
+        })
+        .then_with(|| {
+            score(right.cvss.as_ref().map(|value| value.score))
+                .total_cmp(&score(left.cvss.as_ref().map(|value| value.score)))
+        })
+        .then_with(|| left.cve.as_str().cmp(right.cve.as_str()))
+}
+
 pub fn sort_findings(findings: &mut [CveFinding]) {
-    findings.sort_by(|left, right| {
-        right
-            .known_exploited
-            .is_some()
-            .cmp(&left.known_exploited.is_some())
-            .then_with(|| {
-                score(right.epss.as_ref().map(|value| value.score))
-                    .total_cmp(&score(left.epss.as_ref().map(|value| value.score)))
-            })
-            .then_with(|| {
-                score(right.cvss.as_ref().map(|value| value.score))
-                    .total_cmp(&score(left.cvss.as_ref().map(|value| value.score)))
-            })
-            .then_with(|| left.cve.as_str().cmp(right.cve.as_str()))
-    });
+    findings.sort_by(finding_priority);
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ use crate::sanitize::SafeText;
 
 const META_FILE: &str = "meta.json";
 const READ_LIMIT: u64 = 200 * 1024 * 1024;
+const REFRESH_AFTER_SECONDS: u64 = 20 * 60 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceMeta {
@@ -22,14 +23,6 @@ pub struct SourceMeta {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CacheMeta {
     pub sources: BTreeMap<String, SourceMeta>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SourceSnapshot {
-    pub age_days: Option<u64>,
-    pub stale: bool,
-    pub entries: usize,
-    pub available: bool,
 }
 
 pub struct CacheStore {
@@ -72,22 +65,11 @@ impl CacheStore {
         fsio::write_atomic(&self.root.join(META_FILE), &text)
     }
 
-    pub fn snapshot(&self, source: &str, stale_after_days: u64) -> SourceSnapshot {
-        let Some(meta) = self.meta.sources.get(source) else {
-            return SourceSnapshot {
-                age_days: None,
-                stale: true,
-                entries: 0,
-                available: false,
-            };
-        };
-        let age_days = clock::age_in_days(clock::unix_now(), meta.fetched_at);
-        SourceSnapshot {
-            age_days: Some(age_days),
-            stale: age_days > stale_after_days,
-            entries: meta.entries,
-            available: true,
-        }
+    pub fn needs_refresh(&self, source: &str) -> bool {
+        self.meta
+            .sources
+            .get(source)
+            .is_none_or(|meta| !is_recent(clock::unix_now(), meta.fetched_at))
     }
 
     pub fn record_source(&mut self, name: &str, entries: usize) -> io::Result<()> {
@@ -111,11 +93,6 @@ impl CacheStore {
         self.source_path(name, file).is_file()
     }
 
-    pub fn file_age_days(&self, name: &str, file: &str) -> Option<u64> {
-        let seconds = modified_seconds(&self.source_path(name, file))?;
-        Some(clock::age_in_days(clock::unix_now(), seconds))
-    }
-
     fn oldest_file_time(&self, name: &str) -> Option<u64> {
         std::fs::read_dir(self.root.join(name))
             .ok()?
@@ -125,9 +102,16 @@ impl CacheStore {
             .min()
     }
 
+    fn oldest_used_time(&self, name: &str, files: &[String]) -> Option<u64> {
+        files
+            .iter()
+            .filter_map(|file| modified_seconds(&self.source_path(name, file)))
+            .min()
+    }
+
     pub fn is_fresh(&self, name: &str, file: &str) -> bool {
-        self.file_age_days(name, file)
-            .is_some_and(|age| age <= stale_threshold(name))
+        modified_seconds(&self.source_path(name, file))
+            .is_some_and(|modified| is_recent(clock::unix_now(), modified))
     }
 
     pub fn file_count(&self, name: &str) -> usize {
@@ -139,14 +123,17 @@ impl CacheStore {
         })
     }
 
-    pub fn status_rows(&self) -> Vec<IntelSourceStatus> {
+    pub fn status_rows(&self, used: &BTreeMap<&str, Vec<String>>) -> Vec<IntelSourceStatus> {
         let now = clock::unix_now();
         SOURCES
             .iter()
             .map(|source| match self.meta.sources.get(*source) {
                 Some(meta) => {
                     let fetched_at = if PER_FILE_SOURCES.contains(source) {
-                        self.oldest_file_time(source).unwrap_or(meta.fetched_at)
+                        used.get(source)
+                            .and_then(|files| self.oldest_used_time(source, files))
+                            .or_else(|| self.oldest_file_time(source))
+                            .unwrap_or(meta.fetched_at)
                     } else {
                         meta.fetched_at
                     };
@@ -175,6 +162,10 @@ impl CacheStore {
 
 pub const SOURCES: [&str; 6] = ["nvd", "osv", "kev", "epss", "exploitdb", "eol"];
 const PER_FILE_SOURCES: [&str; 3] = ["nvd", "eol", "osv"];
+
+fn is_recent(now: u64, fetched_at: u64) -> bool {
+    now.saturating_sub(fetched_at) < REFRESH_AFTER_SECONDS
+}
 
 fn modified_seconds(path: &Path) -> Option<u64> {
     let modified = std::fs::metadata(path)
@@ -252,7 +243,6 @@ mod tests {
         assert!(!store.is_fresh("nvd", "php__php.json"));
         store.write_file("nvd", "php__php.json", b"{}").unwrap();
         assert!(store.is_fresh("nvd", "php__php.json"));
-        assert_eq!(store.file_age_days("nvd", "php__php.json"), Some(0));
         assert_eq!(store.file_count("nvd"), 1);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -263,7 +253,7 @@ mod tests {
         let mut store = CacheStore::open(root.clone()).unwrap();
         store.write_file("osv", "npm__jquery.json", b"[]").unwrap();
         store.record_source("osv", 1).unwrap();
-        let rows = store.status_rows();
+        let rows = store.status_rows(&BTreeMap::new());
         let names: Vec<&str> = rows.iter().map(|row| row.source.as_str()).collect();
         assert_eq!(names, vec!["nvd", "osv", "kev", "epss", "exploitdb", "eol"]);
         let osv = rows
@@ -273,6 +263,56 @@ mod tests {
         assert!(osv.available);
         assert_eq!(osv.entries, 1);
         assert_eq!(osv.age_days, Some(0));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn age_file(store: &CacheStore, name: &str, file: &str, seconds: u64) {
+        let modified = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(seconds))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(store.source_path(name, file))
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    #[test]
+    fn data_from_yesterday_is_refreshed() {
+        let root = std::env::temp_dir().join(format!("findjector-daily-{}", fastrand::u64(..)));
+        let mut store = CacheStore::open(root.clone()).unwrap();
+        assert!(store.needs_refresh("kev"));
+        store.record_source("kev", 1).unwrap();
+        assert!(!store.needs_refresh("kev"));
+        let day = 24 * 60 * 60;
+        store.meta.sources.get_mut("kev").unwrap().fetched_at -= day - 600;
+        assert!(store.needs_refresh("kev"));
+        store.write_file("nvd", "php__php.json", b"{}").unwrap();
+        age_file(&store, "nvd", "php__php.json", day - 600);
+        assert!(!store.is_fresh("nvd", "php__php.json"));
+        age_file(&store, "nvd", "php__php.json", 3_600);
+        assert!(store.is_fresh("nvd", "php__php.json"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_age_follows_the_files_a_scan_used() {
+        let root = std::env::temp_dir().join(format!("findjector-used-{}", fastrand::u64(..)));
+        let mut store = CacheStore::open(root.clone()).unwrap();
+        store.write_file("nvd", "php__php.json", b"{}").unwrap();
+        store.write_file("nvd", "f5__nginx.json", b"{}").unwrap();
+        store.record_source("nvd", 2).unwrap();
+        age_file(&store, "nvd", "f5__nginx.json", 30 * 24 * 60 * 60);
+        let stale = |used: &BTreeMap<&str, Vec<String>>| {
+            store
+                .status_rows(used)
+                .iter()
+                .any(|row| row.source.as_str() == "nvd" && row.stale)
+        };
+        assert!(stale(&BTreeMap::new()));
+        let used = BTreeMap::from([("nvd", vec!["php__php.json".to_owned()])]);
+        assert!(!stale(&used));
         let _ = std::fs::remove_dir_all(root);
     }
 

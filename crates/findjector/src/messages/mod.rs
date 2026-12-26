@@ -59,7 +59,7 @@ pub const CLI_SCAN_ALLOW_PRIVATE: &str =
     "Allow connections to loopback, private, and link-local addresses";
 pub const CLI_SCAN_ALLOW_PUBLIC_SUFFIX: &str = "Allow a target that is a public suffix or a single-label name (every host under it is in scope)";
 pub const CLI_SCAN_INSECURE: &str = "Do not verify the target TLS certificate";
-pub const CLI_UPDATE_FORCE: &str = "Re-download every source even if the cache is fresh";
+pub const CLI_UPDATE_FORCE: &str = "Re-download every source, even data from the last day";
 pub const CLI_UPDATE_SOURCE: &str =
     "Only refresh this source (kev, epss, exploitdb, eol, nvd, osv); repeatable";
 pub const CLI_UPDATE_CPE: &str =
@@ -392,7 +392,7 @@ pub fn update_source_ok(source: &str, entries: usize) -> String {
 }
 
 pub fn update_source_fresh(source: &str) -> String {
-    format!("{source}: cache is fresh, skipped (use --force to refresh)")
+    format!("{source}: downloaded within the last day, skipped (use --force to refresh)")
 }
 
 pub fn update_nvd_progress(position: usize, total: usize, vendor: &str, product: &str) -> String {
@@ -663,8 +663,17 @@ pub fn stage_label(key: &str) -> &'static str {
     }
 }
 
-pub fn fetching_intel(products: usize, cycles: usize) -> String {
-    format!("fetching missing intel: {products} NVD products, {cycles} lifecycle feeds")
+pub fn refreshing_intel(feeds: &[&str], nvd: usize, osv: usize, eol: usize) -> String {
+    let counted = [(nvd, "nvd"), (osv, "osv"), (eol, "eol")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, source)| format!("{source} ({count})"));
+    let parts: Vec<String> = feeds
+        .iter()
+        .map(|feed| (*feed).to_owned())
+        .chain(counted)
+        .collect();
+    format!("refreshing missing or outdated data: {}", parts.join(", "))
 }
 
 pub fn invalid_cpe_argument(text: &str) -> String {

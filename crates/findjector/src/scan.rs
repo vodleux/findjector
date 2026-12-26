@@ -18,7 +18,7 @@ use crate::exposure;
 use crate::fingerprint::rules::{self, RuleSet};
 use crate::fingerprint::{self, Collector, wordpress};
 use crate::intel::IntelStore;
-use crate::intel::update::{self, fetch_missing};
+use crate::intel::update::{self, RefreshPlan, Source, refresh_for_scan};
 use crate::messages;
 use crate::net::dns::DnsResolver;
 use crate::net::{ClientProfile, HttpClient, HttpResponse, NetError};
@@ -270,13 +270,8 @@ fn needs_mapping(technology: &Technology) -> bool {
     technology.version.is_some() && technology.confidence >= Confidence::Medium
 }
 
-struct MissingIntel {
-    cpes: Vec<(String, String)>,
-    osv: Vec<(String, String)>,
-    slugs: Vec<String>,
-}
-
-fn missing_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> MissingIntel {
+fn outdated_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> RefreshPlan {
+    let mut matchable = false;
     let mut cpes = BTreeSet::new();
     let mut osv = BTreeSet::new();
     let mut slugs = BTreeSet::new();
@@ -296,6 +291,7 @@ fn missing_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> M
             slugs.insert(slug.clone());
         }
         if needs_mapping(technology) {
+            matchable |= !product.cpes.is_empty() || !product.osv.is_empty();
             for (vendor, name) in &product.cpes {
                 if !store.has_fresh_nvd(vendor, name) {
                     cpes.insert((vendor.clone(), name.clone()));
@@ -308,10 +304,15 @@ fn missing_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> M
             }
         }
     }
-    MissingIntel {
-        cpes: cpes.into_iter().collect(),
-        osv: osv.into_iter().collect(),
-        slugs: slugs.into_iter().collect(),
+    let feeds = [Source::Kev, Source::Epss, Source::ExploitDb]
+        .into_iter()
+        .filter(|feed| matchable && store.needs_refresh(feed.name()))
+        .collect();
+    RefreshPlan {
+        feeds,
+        nvd_products: cpes.into_iter().collect(),
+        osv_packages: osv.into_iter().collect(),
+        eol_slugs: slugs.into_iter().collect(),
     }
 }
 
@@ -656,27 +657,19 @@ async fn apply_intel(
 ) -> Vec<IntelSourceStatus> {
     let mut store = IntelStore::open(&settings.cache_dir);
     if !plan.offline && !cancel.is_cancelled() {
-        let missing = missing_intel(hosts, rules, &store);
-        if !missing.cpes.is_empty() || !missing.slugs.is_empty() || !missing.osv.is_empty() {
+        let refresh = outdated_intel(hosts, rules, &store);
+        if !refresh.is_empty() {
+            let feeds: Vec<&str> = refresh.feeds.iter().map(|feed| feed.name()).collect();
             console.stage(
                 "intel",
-                &messages::fetching_intel(
-                    missing.cpes.len().saturating_add(missing.osv.len()),
-                    missing.slugs.len(),
+                &messages::refreshing_intel(
+                    &feeds,
+                    refresh.nvd_products.len(),
+                    refresh.osv_packages.len(),
+                    refresh.eol_slugs.len(),
                 ),
             );
-            for line in fetch_missing(
-                settings,
-                &settings.cache_dir,
-                &missing.cpes,
-                &missing.osv,
-                &missing.slugs,
-                cancel,
-            )
-            .await
-            {
-                notes.push(Note::info("intel", &line));
-            }
+            notes.extend(refresh_for_scan(settings, &refresh, cancel).await);
             store = IntelStore::open(&settings.cache_dir);
         }
     }
