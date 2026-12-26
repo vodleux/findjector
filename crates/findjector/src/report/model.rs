@@ -296,6 +296,8 @@ pub struct Technology {
     pub vulnerability_note: SafeText,
     #[serde(default)]
     pub cves_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<DistributionPackage>,
     pub findings: Vec<CveFinding>,
 }
 
@@ -338,6 +340,68 @@ pub struct CveFinding {
     pub exploit_references: Vec<ExploitReference>,
     pub match_evidence: SafeText,
     pub caveats: Vec<SafeText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_fix: Option<PackageFix>,
+}
+
+impl CveFinding {
+    pub fn is_unlisted(&self) -> bool {
+        self.package_fix
+            .as_ref()
+            .is_some_and(|fix| fix.status == PackageFixStatus::NotListed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageFixStatus {
+    Unpatched,
+    Undetermined,
+    NotListed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseFixState {
+    Unfixed,
+    PerhapsFixed,
+    Fixed,
+    NotAffected,
+    NoRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseFix {
+    pub release: SafeText,
+    pub state: ReleaseFixState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_in: Option<SafeText>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paid: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageFix {
+    pub status: PackageFixStatus,
+    #[serde(default)]
+    pub releases: Vec<ReleaseFix>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuledOutCve {
+    pub cve: SafeText,
+    pub reason: SafeText,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistributionPackage {
+    pub distribution: SafeText,
+    pub name: SafeText,
+    pub releases: Vec<SafeText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<SafeText>,
+    #[serde(default)]
+    pub ruled_out: Vec<RuledOutCve>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -418,6 +482,8 @@ pub struct Summary {
     pub potential_cves: usize,
     pub known_exploited_cves: usize,
     pub cves_with_public_exploit: usize,
+    #[serde(default)]
+    pub ruled_out_cves: usize,
     pub end_of_life_products: usize,
     pub exposures: usize,
     #[serde(default)]

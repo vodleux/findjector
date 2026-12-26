@@ -9,7 +9,9 @@ use crate::intel::store::{Assessment, IntelStore, sort_findings};
 use crate::messages;
 use crate::output::Console;
 use crate::report::compute_summary;
-use crate::report::model::{CveFinding, HostReport, Note, SCHEMA_VERSION, ScanReport, Technology};
+use crate::report::model::{
+    CveFinding, DistributionPackage, HostReport, Note, SCHEMA_VERSION, ScanReport, Technology,
+};
 use crate::scan::{assess_technology, refresh_intel, tool_info, write_outputs};
 
 const STAGE: &str = "recheck";
@@ -107,6 +109,28 @@ impl Feeds {
     }
 }
 
+fn keep_package_verdicts(
+    package: &DistributionPackage,
+    earlier: &[CveFinding],
+    findings: &mut Vec<CveFinding>,
+) {
+    findings.retain(|finding| {
+        package
+            .ruled_out
+            .iter()
+            .all(|ruled_out| ruled_out.cve != finding.cve)
+    });
+    for finding in findings {
+        if let Some(previous) = earlier
+            .iter()
+            .find(|old| old.cve == finding.cve && old.package_fix.is_some())
+        {
+            finding.caveats.clone_from(&previous.caveats);
+            finding.package_fix.clone_from(&previous.package_fix);
+        }
+    }
+}
+
 fn merge(technology: &mut Technology, assessment: Assessment, feeds: &Feeds) {
     let earlier = std::mem::take(&mut technology.findings);
     let mut findings = assessment.findings;
@@ -114,6 +138,10 @@ fn merge(technology: &mut Technology, assessment: Assessment, feeds: &Feeds) {
         if let Some(previous) = earlier.iter().find(|old| old.cve == finding.cve) {
             feeds.restore(finding, previous);
         }
+    }
+    match (assessment.package, &technology.package) {
+        (None, Some(package)) => keep_package_verdicts(package, &earlier, &mut findings),
+        (package, _) => technology.package = package,
     }
     if !assessment.complete {
         let known: BTreeSet<String> = findings
@@ -416,6 +444,49 @@ mod tests {
         let again = lab.run(&outcome.report).await;
         assert!(again.changes.is_empty());
         assert_eq!(again.report.notes.len(), outcome.report.notes.len());
+    }
+
+    fn cache_package(lab: &Lab, fixed: &str) {
+        lab.cache(
+            cache::DISTRIBUTION,
+            &cache::osv_file_name("Ubuntu", "php8.1"),
+            &format!(
+                r#"{{"releases":{{"22.04":{{"tracked_until":"2030-01-01","versions":["8.1.5-1ubuntu1","{fixed}"]}}}},"cves":{{"CVE-2030-0001":{{"published":"2030-01-01","tracked":true,"releases":{{"22.04":{{"fixed":"{fixed}"}}}}}}}}}}"#
+            ),
+        );
+    }
+
+    fn ubuntu_report() -> ScanReport {
+        let mut report = php_report();
+        let technology = &mut report.hosts[0].technologies[0];
+        technology.package = None;
+        technology.signals[0].evidence =
+            SafeText::from_trusted("X-Powered-By: PHP/8.1.5-1ubuntu2.3");
+        report
+    }
+
+    #[tokio::test]
+    async fn package_verdicts_survive_a_recheck_without_package_data() {
+        for (fixed, reported) in [("8.1.5-1ubuntu2.2", 0), ("8.1.5-1ubuntu2.9", 1)] {
+            let lab = Lab::new();
+            lab.cache("nvd", &cache::nvd_file_name("php", "php"), NEW_CVE);
+            cache_package(&lab, fixed);
+            let first = lab.run(&ubuntu_report()).await.report;
+            let technology = &first.hosts[0].technologies[0];
+            assert_eq!(technology.findings.len(), reported, "{fixed}");
+            let package = technology.package.as_ref().unwrap();
+            assert_eq!(package.ruled_out.len(), 1 - reported);
+            std::fs::remove_dir_all(lab.settings.cache_dir.join(cache::DISTRIBUTION)).unwrap();
+            let second = lab.run(&first).await;
+            assert!(second.changes.is_empty(), "{fixed}");
+            let after = &second.report.hosts[0].technologies[0];
+            assert_eq!(after.package, technology.package);
+            assert_eq!(after.findings.len(), reported);
+            for (left, right) in after.findings.iter().zip(&technology.findings) {
+                assert_eq!(left.package_fix, right.package_fix);
+                assert_eq!(left.caveats, right.caveats);
+            }
+        }
     }
 
     #[tokio::test]

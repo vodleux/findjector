@@ -1,0 +1,78 @@
+name: Recheck reports
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recheck
+  cancel-in-progress: false
+
+jobs:
+  recheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      VERSION: v0.4.0
+    steps:
+      - name: Refuse public repositories
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          private="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .private)"
+          if [ "$private" != "true" ]; then
+            echo "::error::Reports describe weaknesses. Keep them in a private repository."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Findjector
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="findjector-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          cd "$RUNNER_TEMP"
+          gh release download "$VERSION" --repo vodleux/findjector --pattern "$archive"
+          gh attestation verify "$archive" --repo vodleux/findjector \
+            --source-ref "refs/tags/${VERSION}" \
+            --signer-workflow vodleux/findjector/.github/workflows/release.yml
+          tar -xzf "$archive"
+          sudo install -m 0755 "${archive%.tar.gz}/findjector" /usr/local/bin/findjector
+      - name: Recheck
+        id: recheck
+        env:
+          FINDJECTOR_NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+        run: |
+          set -euo pipefail
+          status=0
+          findjector recheck reports/*.json --in-place --fail-on-new > "$RUNNER_TEMP/recheck.txt" || status=$?
+          {
+            echo '~~~~~~text'
+            cat "$RUNNER_TEMP/recheck.txt"
+            echo '~~~~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -eq 3 ]; then
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "::error::New vulnerabilities match a report. See the job summary."
+          fi
+          exit "$status"
+      - name: Keep the updated reports
+        if: ${{ failure() && steps.recheck.outputs.new == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- reports
+          git diff --cached --quiet || git commit -m "Recheck reports"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${GITHUB_REF_NAME}"

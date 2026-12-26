@@ -14,10 +14,11 @@ It is a single self-contained binary written in Rust, statically linked on Linux
 - **Crawl and brute force in one engine.** Links, commented-out links, `Link` and `Refresh` headers, `robots.txt`, sitemaps, archived URLs and endpoints found in JavaScript feed the same queue as the wordlist, and every newly found directory gets its own calibration.
 - **Per-directory soft-404 detection.** Each directory is probed with random names, and the responses are fingerprinted by structure (tag sequence, text shape, status, redirect target), not just by size. Catch-all pages that answer `200 OK` for everything are suppressed, while real pages that only look similar are kept.
 - **Versions you can trust.** Versions are compared numerically per product (OpenSSL letter releases included). Partial versions, conflicting signals and distribution banners lower the confidence, and low-confidence or unknown versions never produce CVE claims.
-- **Honest vulnerability language.** A finding says *potentially affected* and shows the exact NVD configuration or OSV advisory range that matched. Distribution packages get a backport warning. Unbounded "all versions" records are ignored, and products whose version string does not identify a release (such as the CLR number in `X-AspNet-Version`) say so instead of guessing.
+- **Honest vulnerability language.** A finding says *potentially affected* and shows the exact NVD configuration or OSV advisory range that matched. Unbounded "all versions" records are ignored, and products whose version string does not identify a release (such as the CLR number in `X-AspNet-Version`) say so instead of guessing.
+- **Debian and Ubuntu fixes taken into account.** Distributions fix a CVE without changing the version a server shows. When a banner names Debian or Ubuntu, Findjector checks the distribution's own records: CVEs its package does not have are ruled out, and the rest say whether the fix is missing, possibly installed or not released yet. Other distributions get a backport warning.
 - **Front-end libraries matched precisely.** jQuery, Bootstrap, AngularJS, React, Vue, Lodash and other packages are matched against OSV advisories by exact semantic version, which catches advisories NVD does not map to a CPE.
 - **WordPress extensions included.** Detected plugins and themes are matched by slug and version against WPVulnerability, without an API key. Extensions the database does not know are reported as not checked, never as clean.
-- **Prioritised, not just listed.** Findings are ordered by CISA KEV status, then EPSS, then CVSS, with Exploit-DB references for context only.
+- **Prioritised, not just listed.** Findings are ordered by CISA KEV status, then EPSS, then CVSS, and CVEs the distribution does not list for its package come last, with Exploit-DB references for context only.
 - **Evidence-verified exposure checks.** `.git`, `.env`, backups, SQL dumps, `phpinfo()`, actuator endpoints and more are confirmed by content signatures, so soft-404 pages never become findings. Secret values are never written to reports.
 - **Hardened by design.** Strict scope, refusal of private, loopback and cloud metadata addresses (rebinding-safe), response and decompression caps, crawler-trap limits, terminal and Markdown/HTML escaping, `#![forbid(unsafe_code)]`, and no panics in non-test code.
 
@@ -28,9 +29,9 @@ It is a single self-contained binary written in Rust, statically linked on Linux
 Every release ships static Linux binaries (x86_64 and aarch64, musl) and macOS binaries (Intel and Apple silicon) with SHA-256 checksums, a CycloneDX SBOM and Sigstore build provenance. Verify a download before running it:
 
 ```sh
-gh attestation verify findjector-v0.3.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify findjector-v0.4.0-x86_64-unknown-linux-musl.tar.gz \
   --repo vodleux/findjector \
-  --source-ref refs/tags/v0.3.0 \
+  --source-ref refs/tags/v0.4.0 \
   --signer-workflow vodleux/findjector/.github/workflows/release.yml
 ```
 
@@ -72,7 +73,7 @@ findjector scan [OPTIONS] <TARGET>
 findjector scan [OPTIONS] --targets-file <FILE>
 findjector update [--force] [--source NAME]... [--cpe VENDOR:PRODUCT]...
 findjector diff <BEFORE.json> <AFTER.json> [--json] [--fail-on-new]
-findjector recheck <REPORT.json> [--fail-on-new] [-o DIR]
+findjector recheck <REPORT.json>... [--fail-on-new] [--in-place] [-o DIR]
 findjector rules list [--rules PATH]...
 findjector rules check <PATH>...
 ```
@@ -107,7 +108,7 @@ Examples:
 findjector scan https://staging.example.com:8443 --no-subdomains --html report.html
 findjector scan example.com --rate 25 --concurrency 8 --resume scan.state -o out/
 findjector diff out/last-week.json out/today.json --fail-on-new
-findjector recheck out/last-week.json --fail-on-new
+findjector recheck out/*.json --in-place --fail-on-new
 findjector scan -T targets.txt --profile quick --fail-on high -o out/
 findjector update --cpe php:php --cpe f5:nginx
 ```
@@ -128,7 +129,7 @@ Exit codes: `0` success, `1` error, `2` usage error, `3` findings at or above `-
 6. **Exposures.** Content-verified checks for leaked repositories, environment files, backups, dumps, keys, diagnostics pages and directory listings.
 7. **More hosts.** Host names referenced by the scanned pages, scripts, headers, redirects and certificates are resolved and scanned in further rounds (three by default).
 8. **Subdomain takeover.** Dangling CNAMEs and unclaimed-resource pages on 15 hosting providers, reported as candidates only.
-9. **Intel.** Exact-version matching against NVD configurations, OSV advisories and WPVulnerability records, enriched with KEV, EPSS, Exploit-DB references and end-of-life status.
+9. **Intel.** Exact-version matching against NVD configurations, OSV advisories and WPVulnerability records, checked against Debian and Ubuntu package records where a banner names them, and enriched with KEV, EPSS, Exploit-DB references and end-of-life status.
 10. **Reports.** JSON (schema version 3), Markdown, self-contained HTML, SARIF 2.1.0 and CSV, plus an optional JSON Lines stream.
 
 ## Reading the results
@@ -137,6 +138,7 @@ On a terminal, a scan shows one animated status line per stage (subdomain discov
 
 - **Confidence.** `high` means the same exact version was seen in at least two independent places. `medium` means one exact signal or a distribution banner. `low` means a partial version, conflicting versions or no version at all. Only `medium` and `high` versions are matched against CVEs.
 - **Potentially affected.** The detected version falls inside a published affected range. Configuration-dependent records list their conditions, including records for a single build such as Windows, and records NVD has not finished analysing are marked.
+- **Distro fix** appears when a banner names Debian or Ubuntu. `missing`: the detected package does not contain the released fix. `none yet`: the distribution has released no fix. `possible`: the fix was released without changing the visible version, so check the installed package; the report names the version that contains it. `not listed`: the distribution tracks the package but lists no such CVE for it, which usually means its build is not affected.
 - **Exploit references** come from Exploit-DB and are links only. Findjector never downloads or runs them.
 - **Takeover candidates** and **exposures** describe what was observed. Confirm them by hand before you report them.
 

@@ -1,16 +1,18 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs::File;
 use std::io::IsTerminal;
 use std::process::{Command, Stdio};
 
 use crate::config::ENV_NO_COLOR;
+use crate::messages;
 use crate::sanitize;
 
 const MIN_WIDTH: usize = 40;
 const MAX_WIDTH: usize = 220;
 const DEFAULT_TERMINAL_WIDTH: usize = 100;
 const DEFAULT_PIPE_WIDTH: usize = 140;
-const CELL_LIMIT: usize = 400;
+const CELL_LIMIT: usize = 8_000;
 const STTY_PATHS: [&str; 2] = ["/bin/stty", "/usr/bin/stty"];
 const ELLIPSIS: char = '…';
 const SQUEEZE_FLOOR: usize = 3;
@@ -187,6 +189,7 @@ pub struct Column {
     flexible: bool,
     priority: u8,
     wrap: bool,
+    optional: Option<u8>,
 }
 
 impl Column {
@@ -198,6 +201,7 @@ impl Column {
             flexible: false,
             priority: 1,
             wrap: false,
+            optional: None,
         }
     }
 
@@ -209,12 +213,19 @@ impl Column {
             flexible: true,
             priority: 1,
             wrap: false,
+            optional: None,
         }
     }
 
     #[must_use]
     pub fn wrapped(mut self) -> Self {
         self.wrap = true;
+        self
+    }
+
+    #[must_use]
+    pub fn optional(mut self, rank: u8) -> Self {
+        self.optional = Some(rank);
         self
     }
 
@@ -309,6 +320,15 @@ impl Cell {
     pub fn dim(text: &str) -> Self {
         Self::new(text, Tone::Dim)
     }
+}
+
+fn pick<T: Clone>(items: &[T], visible: impl Fn(&usize) -> bool) -> Vec<T> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| visible(index))
+        .map(|(_, item)| item.clone())
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -437,7 +457,70 @@ impl Table {
         self.render_with(total_width, &AnsiPainter { colour })
     }
 
+    fn hidden_columns(&self, total: usize) -> BTreeSet<usize> {
+        let needed: Vec<usize> = self
+            .natural_widths()
+            .into_iter()
+            .zip(&self.columns)
+            .map(|(natural, column)| {
+                let width = if column.flexible {
+                    natural.min(column.min)
+                } else {
+                    natural
+                };
+                width.saturating_add(3)
+            })
+            .collect();
+        let mut hidden = BTreeSet::new();
+        loop {
+            let used = needed
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !hidden.contains(index))
+                .fold(1_usize, |sum, (_, width)| sum.saturating_add(*width));
+            if used <= total {
+                return hidden;
+            }
+            let next = self
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !hidden.contains(index))
+                .filter_map(|(index, column)| column.optional.map(|rank| (rank, index)))
+                .max();
+            match next {
+                Some((_, index)) => hidden.insert(index),
+                None => return hidden,
+            };
+        }
+    }
+
     pub fn render_with(&self, total_width: usize, painter: &dyn Painter) -> Vec<String> {
+        let hidden = self.hidden_columns(total_width);
+        if hidden.is_empty() {
+            return self.render_all(total_width, painter);
+        }
+        let visible = |index: &usize| !hidden.contains(index);
+        let mut narrow = self.clone();
+        narrow.columns = pick(&self.columns, visible);
+        narrow.rows = self.rows.iter().map(|row| pick(row, visible)).collect();
+        let names: Vec<&str> = hidden
+            .iter()
+            .filter_map(|index| self.columns.get(*index))
+            .map(Column::header)
+            .collect();
+        let mut lines = narrow.render_all(total_width, painter);
+        lines.push(painter.paint(
+            Part::Footer,
+            &fit(
+                &format!("  {}", messages::view_hidden_columns(&names.join(", "))),
+                total_width,
+            ),
+        ));
+        lines
+    }
+
+    fn render_all(&self, total_width: usize, painter: &dyn Painter) -> Vec<String> {
         let widths = self.widths(total_width);
         let border = |left: &str, join: &str, right: &str| {
             let middle: Vec<String> = widths
@@ -647,6 +730,50 @@ mod tests {
             assert_eq!(display_width(row), first, "{row}");
         }
         assert!(lines.iter().any(|row| row.contains('…')));
+    }
+
+    #[test]
+    fn optional_columns_are_hidden_before_identifiers_are_cut() {
+        let mut table = Table::new(
+            "T",
+            vec![
+                Column::fixed("CVE"),
+                Column::flexible("Product", 7),
+                Column::fixed("Exploit").optional(1),
+                Column::flexible("Hosts", 5).optional(2),
+            ],
+        );
+        table.push(vec![
+            Cell::plain("CVE-2026-109618"),
+            Cell::plain("Apache HTTP Server"),
+            Cell::plain("7"),
+            Cell::plain("www.example.test"),
+        ]);
+        table.footer("more");
+        for (width, hidden) in [
+            (80, None),
+            (47, None),
+            (46, Some("Hosts")),
+            (38, Some("Exploit, Hosts")),
+        ] {
+            let lines = table.render(width, false);
+            let text = lines.join("\n");
+            assert!(text.contains("CVE-2026-109618"), "{text}");
+            assert!(
+                lines.iter().all(|line| display_width(line) <= width),
+                "{text}"
+            );
+            assert!(text.contains("more"));
+            assert_eq!(
+                text.contains(&messages::view_hidden_columns("")),
+                hidden.is_some(),
+                "{width}"
+            );
+            for name in ["Exploit", "Hosts"] {
+                let header = lines.get(2).unwrap().contains(name);
+                assert_eq!(header, hidden.is_none_or(|list| !list.contains(name)));
+            }
+        }
     }
 
     #[test]

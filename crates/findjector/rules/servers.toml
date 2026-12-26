@@ -3,6 +3,7 @@ id = "php"
 name = "PHP"
 category = "language"
 cpe = ["php:php"]
+source_package = "php{major}.{minor}"
 eol = "php"
 exact_components = 3
 
@@ -42,6 +43,7 @@ id = "apache_httpd"
 name = "Apache HTTP Server"
 category = "web_server"
 cpe = ["apache:http_server"]
+source_package = "apache2"
 eol = "apache-http-server"
 exact_components = 3
 
@@ -63,6 +65,7 @@ id = "nginx"
 name = "nginx"
 category = "web_server"
 cpe = ["f5:nginx", "nginx:nginx"]
+source_package = "nginx"
 eol = "nginx"
 exact_components = 3
 
@@ -76,7 +79,7 @@ version = 1
 [[rule]]
 product = "nginx"
 kind = "body"
-pattern = '<hr><center>nginx/(\d+\.\d+\.\d+)</center>'
+pattern = '<hr><center>nginx/(\d+\.\d+\.\d+)(?: \([\w .-]{1,40}\))?</center>'
 version = 1
 
 [[product]]
@@ -117,6 +120,7 @@ id = "lighttpd"
 name = "lighttpd"
 category = "web_server"
 cpe = ["lighttpd:lighttpd"]
+source_package = "lighttpd"
 
 [[rule]]
 product = "lighttpd"
@@ -156,13 +160,14 @@ id = "tomcat"
 name = "Apache Tomcat"
 category = "application_server"
 cpe = ["apache:tomcat"]
+source_package = "tomcat{major}"
 eol = "tomcat"
 exact_components = 3
 
 [[rule]]
 product = "tomcat"
 kind = "body"
-pattern = '<h3>Apache Tomcat/(\d+\.\d+\.\d+)</h3>'
+pattern = '<h3>Apache Tomcat/(\d+\.\d+\.\d+)(?: \([\w .-]{1,40}\))?</h3>'
 version = 1
 
 [[rule]]
@@ -197,6 +202,7 @@ id = "openssl"
 name = "OpenSSL"
 category = "library"
 cpe = ["openssl:openssl"]
+source_package = "openssl"
 eol = "openssl"
 scheme = "openssl"
 exact_components = 3
@@ -304,6 +310,7 @@ id = "python"
 name = "Python"
 category = "language"
 cpe = ["python:python"]
+source_package = "python{major}.{minor}"
 eol = "python"
 
 [[rule]]
@@ -421,6 +428,7 @@ id = "mod_perl"
 name = "mod_perl"
 category = "web_server_module"
 cpe = ["apache:mod_perl"]
+source_package = "libapache2-mod-perl2"
 exact_components = 3
 
 [[rule]]
@@ -435,6 +443,7 @@ id = "perl"
 name = "Perl"
 category = "language"
 cpe = ["perl:perl"]
+source_package = "perl"
 eol = "perl"
 exact_components = 3
 
@@ -450,6 +459,7 @@ id = "mod_wsgi"
 name = "mod_wsgi"
 category = "web_server_module"
 cpe = ["modwsgi:mod_wsgi"]
+source_package = "mod-wsgi"
 exact_components = 3
 
 [[rule]]

@@ -2,9 +2,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use serde::de::DeserializeOwned;
+
 use crate::fingerprint::rules::Product;
 use crate::fingerprint::wordpress::ExtensionKind;
 use crate::intel::cache::{self, CacheStore};
+use crate::intel::deb;
+use crate::intel::distro::{Banner, Family, Judgement, PackageRecords, State, Verdict};
 use crate::intel::eol::{self, EolResponse, EolResult};
 use crate::intel::epss::{self, EpssValue};
 use crate::intel::exploitdb::{self, ExploitRow};
@@ -16,8 +20,9 @@ use crate::intel::version::{Version, VersionScheme};
 use crate::intel::wpvuln::{self, WpExtension, WpResponse, WpVulnerability};
 use crate::messages;
 use crate::report::model::{
-    Confidence, CveFinding, CvssScore, EpssScore, ExploitReference, IntelSourceStatus,
-    KnownExploited, Lifecycle, Note,
+    Confidence, CveFinding, CvssScore, DistributionPackage, EpssScore, ExploitReference,
+    IntelSourceStatus, KnownExploited, Lifecycle, Note, PackageFix, PackageFixStatus, ReleaseFix,
+    ReleaseFixState, RuledOutCve,
 };
 use crate::sanitize::SafeText;
 
@@ -31,13 +36,11 @@ pub struct Assessment {
     pub vulnerability_note: SafeText,
     pub cves_checked: bool,
     pub complete: bool,
+    pub package: Option<DistributionPackage>,
     pub findings: Vec<CveFinding>,
 }
 
-type NvdCache = BTreeMap<String, Option<Arc<Vec<NvdVulnerability>>>>;
-type OsvCache = BTreeMap<String, Option<Arc<Vec<OsvVulnerability>>>>;
-type WordPressCache = BTreeMap<String, Option<Arc<WpExtension>>>;
-type EolCache = BTreeMap<String, Option<Arc<EolResult>>>;
+type Memo<T> = Mutex<BTreeMap<String, Option<Arc<T>>>>;
 
 struct CveContext {
     known_exploited: Option<KnownExploited>,
@@ -50,15 +53,20 @@ pub struct IntelStore {
     kev: BTreeMap<String, KevEntry>,
     epss: BTreeMap<String, EpssValue>,
     exploits: BTreeMap<String, Vec<ExploitRow>>,
-    nvd: Mutex<NvdCache>,
-    osv: Mutex<OsvCache>,
-    eol: Mutex<EolCache>,
-    wordpress: Mutex<WordPressCache>,
+    nvd: Memo<Vec<NvdVulnerability>>,
+    osv: Memo<Vec<OsvVulnerability>>,
+    eol: Memo<EolResult>,
+    wordpress: Memo<WpExtension>,
+    distribution: Memo<PackageRecords>,
     notes: Mutex<Vec<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn used_files<T>(memo: &Memo<T>) -> Vec<String> {
+    lock(memo).keys().cloned().collect()
 }
 
 impl IntelStore {
@@ -79,14 +87,8 @@ impl IntelStore {
         };
         Self {
             cache,
-            kev: BTreeMap::new(),
-            epss: BTreeMap::new(),
-            exploits: BTreeMap::new(),
-            nvd: Mutex::new(BTreeMap::new()),
-            osv: Mutex::new(BTreeMap::new()),
-            eol: Mutex::new(BTreeMap::new()),
-            wordpress: Mutex::new(BTreeMap::new()),
             notes: Mutex::new(notes),
+            ..Self::empty()
         }
     }
 
@@ -96,11 +98,12 @@ impl IntelStore {
             kev: BTreeMap::new(),
             epss: BTreeMap::new(),
             exploits: BTreeMap::new(),
-            nvd: Mutex::new(BTreeMap::new()),
-            osv: Mutex::new(BTreeMap::new()),
-            eol: Mutex::new(BTreeMap::new()),
-            wordpress: Mutex::new(BTreeMap::new()),
-            notes: Mutex::new(Vec::new()),
+            nvd: Memo::default(),
+            osv: Memo::default(),
+            eol: Memo::default(),
+            wordpress: Memo::default(),
+            distribution: Memo::default(),
+            notes: Mutex::default(),
         }
     }
 
@@ -166,19 +169,11 @@ impl IntelStore {
 
     pub fn source_status(&self) -> Vec<IntelSourceStatus> {
         let used = BTreeMap::from([
-            ("nvd", lock(&self.nvd).keys().cloned().collect()),
-            ("osv", lock(&self.osv).keys().cloned().collect()),
-            (
-                "eol",
-                lock(&self.eol)
-                    .keys()
-                    .map(|slug| cache::eol_file_name(slug))
-                    .collect(),
-            ),
-            (
-                cache::WPVULNERABILITY,
-                lock(&self.wordpress).keys().cloned().collect(),
-            ),
+            ("nvd", used_files(&self.nvd)),
+            ("osv", used_files(&self.osv)),
+            ("eol", used_files(&self.eol)),
+            (cache::WPVULNERABILITY, used_files(&self.wordpress)),
+            (cache::DISTRIBUTION, used_files(&self.distribution)),
         ]);
         self.cache
             .as_ref()
@@ -204,33 +199,101 @@ impl IntelStore {
             .is_some_and(|cache| cache.is_fresh("osv", &cache::osv_file_name(ecosystem, package)))
     }
 
-    fn osv_entries(&self, ecosystem: &str, package: &str) -> Option<Arc<Vec<OsvVulnerability>>> {
-        let file = cache::osv_file_name(ecosystem, package);
-        if let Some(cached) = lock(&self.osv).get(&file) {
+    fn load<T: DeserializeOwned, R>(
+        &self,
+        memo: &Memo<R>,
+        source: &str,
+        file: String,
+        take: impl FnOnce(T) -> Option<R>,
+    ) -> Option<Arc<R>> {
+        if let Some(cached) = lock(memo).get(&file) {
             return cached.clone();
         }
         let loaded = self.cache.as_ref().and_then(|cache| {
-            if !cache.has_file("osv", &file) {
+            if !cache.has_file(source, &file) {
                 return None;
             }
             match cache
-                .read_source("osv", &file)
+                .read_source(source, &file)
                 .map_err(|error| error.to_string())
                 .and_then(|bytes| {
-                    serde_json::from_slice::<OsvResponse>(&bytes).map_err(|error| error.to_string())
+                    serde_json::from_slice::<T>(&bytes).map_err(|error| error.to_string())
                 }) {
-                Ok(parsed) => Some(Arc::new(parsed.vulns)),
+                Ok(parsed) => take(parsed).map(Arc::new),
                 Err(detail) => {
                     self.note(messages::intel_source_unreadable(
-                        &format!("osv/{file}"),
+                        &format!("{source}/{file}"),
                         &detail,
                     ));
                     None
                 }
             }
         });
-        lock(&self.osv).insert(file, loaded.clone());
+        lock(memo).insert(file, loaded.clone());
         loaded
+    }
+
+    fn osv_entries(&self, ecosystem: &str, package: &str) -> Option<Arc<Vec<OsvVulnerability>>> {
+        self.load(
+            &self.osv,
+            "osv",
+            cache::osv_file_name(ecosystem, package),
+            |parsed: OsvResponse| Some(parsed.vulns),
+        )
+    }
+
+    fn nvd_entries(&self, vendor: &str, product: &str) -> Option<Arc<Vec<NvdVulnerability>>> {
+        self.load(
+            &self.nvd,
+            "nvd",
+            cache::nvd_file_name(vendor, product),
+            |parsed: NvdResponse| Some(parsed.vulnerabilities),
+        )
+    }
+
+    fn eol_result(&self, slug: &str) -> Option<Arc<EolResult>> {
+        self.load(
+            &self.eol,
+            "eol",
+            cache::eol_file_name(slug),
+            |parsed: EolResponse| Some(parsed.result),
+        )
+    }
+
+    fn wordpress_entry(&self, kind: ExtensionKind, slug: &str) -> Option<Arc<WpExtension>> {
+        self.load(
+            &self.wordpress,
+            cache::WPVULNERABILITY,
+            cache::wordpress_file_name(kind.name(), slug),
+            |parsed: WpResponse| parsed.data,
+        )
+    }
+
+    fn package_records(&self, family: Family, package: &str) -> Option<Arc<PackageRecords>> {
+        self.load(
+            &self.distribution,
+            cache::DISTRIBUTION,
+            cache::osv_file_name(family.name(), package),
+            |parsed: PackageRecords| (!parsed.releases.is_empty()).then_some(parsed),
+        )
+    }
+
+    fn has_distribution(&self, family: Family, package: &str) -> bool {
+        self.cache.as_ref().is_some_and(|cache| {
+            cache.has_file(
+                cache::DISTRIBUTION,
+                &cache::osv_file_name(family.name(), package),
+            )
+        })
+    }
+
+    pub fn has_fresh_distribution(&self, family: Family, package: &str) -> bool {
+        self.cache.as_ref().is_some_and(|cache| {
+            cache.is_fresh(
+                cache::DISTRIBUTION,
+                &cache::osv_file_name(family.name(), package),
+            )
+        })
     }
 
     fn context(&self, id: &str) -> CveContext {
@@ -270,35 +333,6 @@ impl IntelStore {
                 &cache::wordpress_file_name(kind.name(), slug),
             )
         })
-    }
-
-    fn wordpress_entry(&self, kind: ExtensionKind, slug: &str) -> Option<Arc<WpExtension>> {
-        let file = cache::wordpress_file_name(kind.name(), slug);
-        if let Some(cached) = lock(&self.wordpress).get(&file) {
-            return cached.clone();
-        }
-        let loaded = self.cache.as_ref().and_then(|cache| {
-            if !cache.has_file(cache::WPVULNERABILITY, &file) {
-                return None;
-            }
-            match cache
-                .read_source(cache::WPVULNERABILITY, &file)
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| {
-                    serde_json::from_slice::<WpResponse>(&bytes).map_err(|error| error.to_string())
-                }) {
-                Ok(parsed) => parsed.data.map(Arc::new),
-                Err(detail) => {
-                    self.note(messages::intel_source_unreadable(
-                        &format!("{}/{file}", cache::WPVULNERABILITY),
-                        &detail,
-                    ));
-                    None
-                }
-            }
-        });
-        lock(&self.wordpress).insert(file, loaded.clone());
-        loaded
     }
 
     fn wordpress_finding(
@@ -342,6 +376,7 @@ impl IntelStore {
                 entry.advisory_link().unwrap_or_default(),
             )),
             caveats,
+            package_fix: None,
         }
     }
 
@@ -371,6 +406,7 @@ impl IntelStore {
                     vulnerability_note: SafeText::from_untrusted(&remarks.join("; ")),
                     cves_checked: checked,
                     complete: checked && !truncated,
+                    package: None,
                     findings,
                 }
             };
@@ -482,6 +518,7 @@ impl IntelStore {
                 version,
             )),
             caveats,
+            package_fix: None,
         }
     }
 
@@ -489,64 +526,6 @@ impl IntelStore {
         self.cache
             .as_ref()
             .is_some_and(|cache| cache.is_fresh("eol", &cache::eol_file_name(slug)))
-    }
-
-    fn nvd_entries(&self, vendor: &str, product: &str) -> Option<Arc<Vec<NvdVulnerability>>> {
-        let file = cache::nvd_file_name(vendor, product);
-        if let Some(cached) = lock(&self.nvd).get(&file) {
-            return cached.clone();
-        }
-        let loaded = self.cache.as_ref().and_then(|cache| {
-            if !cache.has_file("nvd", &file) {
-                return None;
-            }
-            match cache
-                .read_source("nvd", &file)
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| {
-                    serde_json::from_slice::<NvdResponse>(&bytes).map_err(|error| error.to_string())
-                }) {
-                Ok(parsed) => Some(Arc::new(parsed.vulnerabilities)),
-                Err(detail) => {
-                    self.note(messages::intel_source_unreadable(
-                        &format!("nvd/{file}"),
-                        &detail,
-                    ));
-                    None
-                }
-            }
-        });
-        lock(&self.nvd).insert(file, loaded.clone());
-        loaded
-    }
-
-    fn eol_result(&self, slug: &str) -> Option<Arc<EolResult>> {
-        if let Some(cached) = lock(&self.eol).get(slug) {
-            return cached.clone();
-        }
-        let file = cache::eol_file_name(slug);
-        let loaded = self.cache.as_ref().and_then(|cache| {
-            if !cache.has_file("eol", &file) {
-                return None;
-            }
-            match cache
-                .read_source("eol", &file)
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| {
-                    serde_json::from_slice::<EolResponse>(&bytes).map_err(|error| error.to_string())
-                }) {
-                Ok(parsed) => Some(Arc::new(parsed.result)),
-                Err(detail) => {
-                    self.note(messages::intel_source_unreadable(
-                        &format!("eol/{file}"),
-                        &detail,
-                    ));
-                    None
-                }
-            }
-        });
-        lock(&self.eol).insert(slug.to_owned(), loaded.clone());
-        loaded
     }
 
     fn lifecycle(&self, product: &Product, version: &Version) -> Option<Lifecycle> {
@@ -569,7 +548,6 @@ impl IntelStore {
         &self,
         vulnerability: &NvdVulnerability,
         detail: &matcher::MatchDetail,
-        distro: bool,
     ) -> CveFinding {
         let cve = &vulnerability.cve;
         let id = cve.id.clone();
@@ -588,9 +566,6 @@ impl IntelStore {
         });
         let context = self.context(&id);
         let mut caveats = Vec::new();
-        if distro {
-            caveats.push(SafeText::from_trusted(messages::CAVEAT_BACKPORT));
-        }
         if !detail.conditions.is_empty() {
             caveats.push(SafeText::from_untrusted(&messages::caveat_conditions(
                 &detail.conditions.join(", "),
@@ -618,7 +593,74 @@ impl IntelStore {
                 &detail.range,
             )),
             caveats,
+            package_fix: None,
         }
+    }
+
+    fn judge_package(
+        &self,
+        banner: &Banner,
+        name: &str,
+        version: &str,
+        findings: &mut Vec<CveFinding>,
+    ) -> Option<DistributionPackage> {
+        let records = self.package_records(banner.family, name)?;
+        let releases = records.candidates(banner, version);
+        if releases.is_empty() {
+            return None;
+        }
+        let mut ruled_out = Vec::new();
+        findings.retain_mut(|finding| {
+            let published = finding.published.as_ref().map(SafeText::as_str);
+            let Some(judgement) = records.judge(
+                finding.cve.as_str(),
+                published,
+                &releases,
+                version,
+                banner.installed.as_deref(),
+            ) else {
+                return true;
+            };
+            let details = release_details(banner.family, &judgement);
+            let status = match judgement.verdict {
+                Verdict::RuledOut => {
+                    ruled_out.push(RuledOutCve {
+                        cve: finding.cve.clone(),
+                        reason: SafeText::from_untrusted(&details),
+                    });
+                    return false;
+                }
+                Verdict::Unpatched => PackageFixStatus::Unpatched,
+                Verdict::Undetermined => PackageFixStatus::Undetermined,
+                Verdict::NotListed => PackageFixStatus::NotListed,
+            };
+            finding.caveats.insert(
+                0,
+                SafeText::from_untrusted(&match status {
+                    PackageFixStatus::Unpatched => messages::caveat_unpatched(&details),
+                    PackageFixStatus::Undetermined => messages::caveat_undetermined(&details),
+                    PackageFixStatus::NotListed => {
+                        messages::caveat_not_listed(banner.family.name(), name)
+                    }
+                }),
+            );
+            finding.package_fix = Some(PackageFix {
+                status,
+                releases: judgement.releases.iter().map(release_fix).collect(),
+            });
+            true
+        });
+        ruled_out.sort_by(|left, right| left.cve.cmp(&right.cve));
+        Some(DistributionPackage {
+            distribution: SafeText::from_trusted(banner.family.name()),
+            name: SafeText::from_untrusted(name),
+            releases: releases
+                .iter()
+                .map(|release| SafeText::from_untrusted(release))
+                .collect(),
+            installed: banner.installed.as_deref().map(SafeText::from_untrusted),
+            ruled_out,
+        })
     }
 
     pub fn assess(
@@ -627,6 +669,7 @@ impl IntelStore {
         version: Option<&str>,
         confidence: Confidence,
         distro: bool,
+        banner: Option<&Banner>,
     ) -> Assessment {
         let cpe = product
             .cpes
@@ -638,6 +681,7 @@ impl IntelStore {
             vulnerability_note: SafeText::from_trusted(note),
             cves_checked: false,
             complete: false,
+            package: None,
             findings: Vec::new(),
         };
         let Some(text) = version else {
@@ -653,6 +697,7 @@ impl IntelStore {
             vulnerability_note: SafeText::from_trusted(note),
             cves_checked: false,
             complete: false,
+            package: None,
             findings: Vec::new(),
         };
         if confidence == Confidence::Low || !product.is_exact_version(text) {
@@ -666,6 +711,7 @@ impl IntelStore {
                     vulnerability_note: SafeText::from_untrusted(note),
                     cves_checked: false,
                     complete: true,
+                    package: None,
                     findings: Vec::new(),
                 },
                 None => partial(messages::NO_CPE_NOTE),
@@ -690,7 +736,7 @@ impl IntelStore {
                 if let Some(detail) =
                     matcher::match_cve(&vulnerability.cve, vendor, name, &parsed, product.scheme)
                 {
-                    findings.push(self.finding(vulnerability, &detail, distro));
+                    findings.push(self.finding(vulnerability, &detail));
                 }
             }
         }
@@ -713,28 +759,144 @@ impl IntelStore {
         if cached == 0 {
             return partial(messages::NVD_CACHE_MISSING_NOTE);
         }
+        let package = banner
+            .zip(product.source_package(text))
+            .and_then(|(banner, name)| self.judge_package(banner, &name, text, &mut findings));
+        if distro {
+            for finding in findings
+                .iter_mut()
+                .filter(|finding| finding.package_fix.is_none())
+            {
+                finding
+                    .caveats
+                    .insert(0, SafeText::from_trusted(messages::CAVEAT_BACKPORT));
+            }
+        }
         sort_findings(&mut findings);
         let all_cached = cached == product.cpes.len().saturating_add(product.osv.len());
         let truncated = findings.len() > MAX_FINDINGS_PER_TECHNOLOGY;
         findings.truncate(MAX_FINDINGS_PER_TECHNOLOGY);
-        let note = match (findings.is_empty(), distro) {
-            (true, _) => messages::NO_MATCHING_CVE_NOTE,
-            (false, true) => messages::CVE_DISTRO_NOTE,
-            (false, false) => messages::CVE_FOUND_NOTE,
+        let mut remarks = match (&package, findings.is_empty(), distro) {
+            (Some(package), _, _) => vec![package_remark(package, &findings)],
+            (None, true, _) => vec![messages::NO_MATCHING_CVE_NOTE.to_owned()],
+            (None, false, true) => vec![messages::CVE_DISTRO_NOTE.to_owned()],
+            (None, false, false) => vec![messages::CVE_FOUND_NOTE.to_owned()],
         };
+        if !all_cached {
+            remarks.push(messages::PARTIAL_DATA_NOTE.to_owned());
+        }
+        if package.is_none()
+            && let Some((banner, name)) = banner.zip(product.source_package(text))
+            && !self.has_distribution(banner.family, &name)
+        {
+            remarks.push(messages::package_records_missing(
+                banner.family.name(),
+                &name,
+            ));
+        }
         Assessment {
             cpe,
             lifecycle,
-            vulnerability_note: if all_cached {
-                SafeText::from_trusted(note)
-            } else {
-                SafeText::from_trusted(&format!("{note}; {}", messages::PARTIAL_DATA_NOTE))
-            },
+            vulnerability_note: SafeText::from_untrusted(&remarks.join("; ")),
             cves_checked: true,
             complete: all_cached && !truncated,
+            package,
             findings,
         }
     }
+}
+
+fn release_fix((release, state): &(String, State)) -> ReleaseFix {
+    let (kind, fix) = match state {
+        State::Unfixed(fix) => (ReleaseFixState::Unfixed, Some(fix)),
+        State::PerhapsFixed(fix) => (ReleaseFixState::PerhapsFixed, Some(fix)),
+        State::Fixed(fix) => (ReleaseFixState::Fixed, Some(fix)),
+        State::NotAffected => (ReleaseFixState::NotAffected, None),
+        State::NotListed | State::NoRecord => (ReleaseFixState::NoRecord, None),
+    };
+    ReleaseFix {
+        release: SafeText::from_untrusted(release),
+        state: kind,
+        fixed_in: fix
+            .and_then(|fix| fix.fixed.as_deref())
+            .map(SafeText::from_untrusted),
+        paid: fix.is_some_and(|fix| fix.paid),
+    }
+}
+
+fn release_details(family: Family, judgement: &Judgement) -> String {
+    let parts: Vec<String> = judgement
+        .releases
+        .iter()
+        .map(|(release, state)| {
+            let text = match state {
+                State::Unfixed(fix) | State::PerhapsFixed(fix) | State::Fixed(fix) => {
+                    fix.fixed.as_ref().map_or_else(
+                        || messages::release_without_fix(fix.unimportant),
+                        |version| messages::release_fixed_in(version, fix.paid),
+                    )
+                }
+                State::NotAffected => messages::RELEASE_NOT_AFFECTED.to_owned(),
+                State::NotListed | State::NoRecord => messages::RELEASE_WITHOUT_RECORD.to_owned(),
+            };
+            format!("{} {release}: {text}", family.name())
+        })
+        .collect();
+    parts.join(", ")
+}
+
+fn package_remark(package: &DistributionPackage, findings: &[CveFinding]) -> String {
+    let count = |status: PackageFixStatus| {
+        findings
+            .iter()
+            .filter(|finding| {
+                finding
+                    .package_fix
+                    .as_ref()
+                    .is_some_and(|fix| fix.status == status)
+            })
+            .count()
+    };
+    let mut newest: BTreeMap<&str, &str> = BTreeMap::new();
+    for fix in findings
+        .iter()
+        .filter_map(|finding| finding.package_fix.as_ref())
+        .flat_map(|fix| fix.releases.iter())
+    {
+        if let Some(version) = &fix.fixed_in {
+            let known = newest
+                .entry(fix.release.as_str())
+                .or_insert_with(|| version.as_str());
+            if deb::compare(version.as_str(), known) == std::cmp::Ordering::Greater {
+                *known = version.as_str();
+            }
+        }
+    }
+    let releases: Vec<&str> = package.releases.iter().map(SafeText::as_str).collect();
+    messages::package_assessment(
+        &messages::package_label(
+            package.name.as_str(),
+            package.installed.as_ref().map(SafeText::as_str),
+            package.distribution.as_str(),
+            &releases,
+        ),
+        &[
+            (
+                count(PackageFixStatus::Unpatched),
+                messages::PACKAGE_UNPATCHED,
+            ),
+            (
+                count(PackageFixStatus::Undetermined),
+                messages::PACKAGE_UNDETERMINED,
+            ),
+            (
+                count(PackageFixStatus::NotListed),
+                messages::PACKAGE_NOT_LISTED,
+            ),
+            (package.ruled_out.len(), messages::PACKAGE_RULED_OUT),
+        ],
+        &newest.into_iter().collect::<Vec<_>>(),
+    )
 }
 
 fn score(value: Option<f64>) -> f64 {
@@ -742,10 +904,14 @@ fn score(value: Option<f64>) -> f64 {
 }
 
 pub fn finding_priority(left: &CveFinding, right: &CveFinding) -> std::cmp::Ordering {
-    right
-        .known_exploited
-        .is_some()
-        .cmp(&left.known_exploited.is_some())
+    left.is_unlisted()
+        .cmp(&right.is_unlisted())
+        .then_with(|| {
+            right
+                .known_exploited
+                .is_some()
+                .cmp(&left.known_exploited.is_some())
+        })
         .then_with(|| {
             score(right.epss.as_ref().map(|value| value.score))
                 .total_cmp(&score(left.epss.as_ref().map(|value| value.score)))
@@ -766,6 +932,7 @@ mod tests {
     use super::*;
     use crate::fingerprint::rules;
     use crate::fsio;
+    use crate::intel::distro::FeedRecord;
 
     const NVD: &str = r#"{"totalResults":3,"vulnerabilities":[
         {"cve":{"id":"CVE-2024-4577","vulnStatus":"Analyzed","published":"2024-06-09T20:15:52.397","descriptions":[{"lang":"en","value":"PHP CGI argument injection"}],"metrics":{"cvssMetricV31":[{"type":"Primary","cvssData":{"version":"3.1","baseScore":9.8,"baseSeverity":"CRITICAL","vectorString":"CVSS:3.1/AV:N"}}]},"configurations":[{"nodes":[{"cpeMatch":[{"vulnerable":true,"criteria":"cpe:2.3:a:php:php:*:*:*:*:*:*:*:*","versionStartIncluding":"7.4.0","versionEndExcluding":"8.1.29"}]}]}]}},
@@ -864,7 +1031,7 @@ mod tests {
     #[test]
     fn exact_versions_are_mapped_with_kev_and_lifecycle() {
         let (store, root) = store_with_fixture();
-        let assessment = store.assess(&php(), Some("7.4.3"), Confidence::Medium, false);
+        let assessment = store.assess(&php(), Some("7.4.3"), Confidence::Medium, false, None);
         let ids: Vec<&str> = assessment
             .findings
             .iter()
@@ -894,16 +1061,124 @@ mod tests {
             (Some("7.4.3"), Confidence::Low),
             (Some("not-a-version"), Confidence::Medium),
         ] {
-            let assessment = store.assess(&php(), version, confidence, false);
+            let assessment = store.assess(&php(), version, confidence, false, None);
             assert!(assessment.findings.is_empty(), "{version:?}");
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn ubuntu_records(root: &Path) {
+        let feed: Vec<FeedRecord> = serde_json::from_str(
+            r#"[
+                {"id":"UBUNTU-CVE-2024-4577","published":"2024-06-09T00:00:00Z","affected":[
+                    {"package":{"name":"php7.4","ecosystem":"Ubuntu:20.04:LTS"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"7.4.3-4ubuntu2.22"}]}],"versions":["7.4.3-4ubuntu1","7.4.3-4ubuntu2.18"]}
+                ]}
+            ]"#,
+        )
+        .unwrap();
+        let records = PackageRecords::build(Family::Ubuntu, "php7.4", &feed);
+        CacheStore::open(root.to_path_buf())
+            .unwrap()
+            .write_file(
+                cache::DISTRIBUTION,
+                &cache::osv_file_name("Ubuntu", "php7.4"),
+                &serde_json::to_vec(&records).unwrap(),
+            )
+            .unwrap();
+    }
+
+    fn ubuntu(installed: Option<&str>) -> Banner {
+        Banner {
+            family: Family::Ubuntu,
+            installed: installed.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn package_records_decide_what_is_reported() {
+        let (_, root) = store_with_fixture();
+        ubuntu_records(&root);
+        let store = IntelStore::open(&root);
+        let assess = |installed: Option<&str>| {
+            store.assess(
+                &php(),
+                Some("7.4.3"),
+                Confidence::Medium,
+                true,
+                Some(&ubuntu(installed)),
+            )
+        };
+        let unknown = assess(None);
+        assert!(unknown.complete);
+        let fix = unknown.findings[0].package_fix.as_ref().unwrap();
+        assert_eq!(fix.status, PackageFixStatus::Undetermined);
+        assert_eq!(fix.releases[0].state, ReleaseFixState::PerhapsFixed);
+        assert_eq!(
+            unknown.findings[0].caveats[0].as_str(),
+            "a package update may already have fixed this (Ubuntu 20.04: fixed in 7.4.3-4ubuntu2.22)"
+        );
+        assert_eq!(
+            unknown.vulnerability_note.as_str(),
+            "package php7.4 on Ubuntu 20.04: 1 possibly fixed by an update; all available fixes are in 7.4.3-4ubuntu2.22 or later"
+        );
+        let old = assess(Some("7.4.3-4ubuntu2.18"));
+        assert_eq!(
+            old.findings[0].package_fix.as_ref().unwrap().status,
+            PackageFixStatus::Unpatched
+        );
+        assert!(
+            old.findings[0]
+                .caveats
+                .iter()
+                .all(|caveat| caveat.as_str() != messages::CAVEAT_BACKPORT)
+        );
+        let patched = assess(Some("7.4.3-4ubuntu2.22"));
+        assert!(patched.findings.is_empty() && patched.cves_checked);
+        let package = patched.package.unwrap();
+        assert_eq!(package.ruled_out.len(), 1);
+        assert_eq!(package.ruled_out[0].cve.as_str(), "CVE-2024-4577");
+        assert_eq!(
+            patched.vulnerability_note.as_str(),
+            "package php7.4 7.4.3-4ubuntu2.22 on Ubuntu 20.04: 1 ruled out"
+        );
+        assert!(
+            store
+                .source_status()
+                .iter()
+                .all(|row| row.source.as_str() != cache::DISTRIBUTION || !row.available)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_package_records_are_mentioned() {
+        let (store, root) = store_with_fixture();
+        let assessment = store.assess(
+            &php(),
+            Some("7.4.3"),
+            Confidence::Medium,
+            true,
+            Some(&ubuntu(None)),
+        );
+        assert!(assessment.package.is_none());
+        assert_eq!(assessment.findings.len(), 1);
+        assert_eq!(
+            assessment.findings[0].caveats[0].as_str(),
+            messages::CAVEAT_BACKPORT
+        );
+        assert!(
+            assessment
+                .vulnerability_note
+                .as_str()
+                .ends_with("Ubuntu package records for php7.4 are not cached")
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn distribution_banners_carry_a_backport_caveat() {
         let (store, root) = store_with_fixture();
-        let assessment = store.assess(&php(), Some("7.4.3"), Confidence::Medium, true);
+        let assessment = store.assess(&php(), Some("7.4.3"), Confidence::Medium, true, None);
         assert_eq!(
             assessment.vulnerability_note.as_str(),
             messages::CVE_DISTRO_NOTE
@@ -920,7 +1195,7 @@ mod tests {
     #[test]
     fn missing_cache_is_reported_instead_of_claiming_no_cves() {
         let store = IntelStore::empty();
-        let assessment = store.assess(&php(), Some("8.3.1"), Confidence::High, false);
+        let assessment = store.assess(&php(), Some("8.3.1"), Confidence::High, false, None);
         assert!(assessment.findings.is_empty());
         assert_eq!(
             assessment.vulnerability_note.as_str(),
@@ -940,7 +1215,7 @@ mod tests {
             .write_file("nvd", &cache::nvd_file_name("php", "php"), b"[1,2")
             .unwrap();
         let store = IntelStore::open(&root);
-        let assessment = store.assess(&php(), Some("8.3.1"), Confidence::High, false);
+        let assessment = store.assess(&php(), Some("8.3.1"), Confidence::High, false, None);
         assert!(assessment.findings.is_empty());
         assert!(store.notes().len() >= 2);
         let _ = std::fs::remove_dir_all(root);

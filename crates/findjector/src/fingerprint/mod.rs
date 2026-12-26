@@ -8,6 +8,7 @@ use url::Url;
 
 use crate::discovery::content::ResponseObserver;
 use crate::discovery::urls::same_origin;
+use crate::intel::distro;
 use crate::intel::version::Version;
 use crate::markup::{HtmlFacts, LinkKind};
 use crate::messages;
@@ -265,6 +266,7 @@ fn technology(
         lifecycle: None,
         vulnerability_note: SafeText::from_trusted(messages::VERSION_UNKNOWN_NOTE),
         cves_checked: false,
+        package: None,
         findings: Vec::new(),
     }
 }
@@ -405,7 +407,12 @@ impl Collector {
             } else {
                 format!("{evidence_prefix}{text}")
             };
-            self.record(rule, source_key.to_owned(), url, &shown, version, false);
+            let distro = version
+                .as_deref()
+                .filter(|_| kind == RuleKind::Body)
+                .and_then(|version| distro::comment_after(&shown, version))
+                .is_some_and(|comment| rules.distro.is_match(comment));
+            self.record(rule, source_key.to_owned(), url, &shown, version, distro);
         }
     }
 
@@ -1059,6 +1066,54 @@ mod tests {
         assert_eq!(shown(&["7.4.3", "8.2"]), ("7.4.3".to_owned(), 1, true));
         assert_eq!(shown(&["7.4.3", "7.4", "8.2.1"]).0, "7.4.3");
         assert_eq!(shown(&["8.2.1", "7.4", "7.4.3"]).0, "7.4.3");
+    }
+
+    #[test]
+    fn error_pages_of_distribution_packages_are_recognised() {
+        for (product, page, version, distribution) in [
+            (
+                "nginx",
+                "<html><body><h1>404 Not Found</h1><hr><center>nginx/1.18.0 (Ubuntu)</center></body></html>",
+                "1.18.0",
+                true,
+            ),
+            (
+                "tomcat",
+                "<html><body><h1>HTTP Status 404</h1><h3>Apache Tomcat/9.0.58 (Ubuntu)</h3></body></html>",
+                "9.0.58",
+                true,
+            ),
+            (
+                "apache_httpd",
+                "<html><body><address>Apache/2.4.57 (Debian) Server at example.test Port 80</address></body></html>",
+                "2.4.57",
+                true,
+            ),
+            (
+                "apache_httpd",
+                "<html><body><address>Apache/2.4.57 (Unix) Server at debian.example.test Port 80</address></body></html>",
+                "2.4.57",
+                false,
+            ),
+        ] {
+            let mut collector = Collector::new(rules());
+            observe(
+                &mut collector,
+                &response(
+                    "http://example.test/missing",
+                    &[("Content-Type", "text/html")],
+                    page,
+                ),
+            );
+            let technologies = collector.finish();
+            let found = find(&technologies, product);
+            assert_eq!(found.version.as_ref().unwrap().as_str(), version);
+            assert_eq!(found.distribution_hint.is_some(), distribution, "{page}");
+            assert_eq!(
+                distro::identify(version, &found.signals).is_some(),
+                distribution
+            );
+        }
     }
 
     #[test]

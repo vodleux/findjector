@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::cancel::Cancel;
@@ -10,12 +11,13 @@ use crate::fingerprint::rules::RuleSet;
 use crate::fingerprint::wordpress::ExtensionKind;
 use crate::intel::cache::{self, CacheStore};
 use crate::intel::cpe;
+use crate::intel::distro::{Family, FeedRecord, PackageRecords};
 use crate::intel::eol::EolResponse;
 use crate::intel::epss;
 use crate::intel::exploitdb;
 use crate::intel::kev::KevCatalog;
 use crate::intel::nvd::{NvdResponse, is_valid_cve_id};
-use crate::intel::osv::{self, OsvResponse};
+use crate::intel::osv::{self, OsvPage, OsvResponse};
 use crate::intel::wpvuln::WpResponse;
 use crate::messages;
 use crate::net::dns::DnsResolver;
@@ -353,16 +355,14 @@ pub async fn update_nvd_product(
     Ok(count)
 }
 
-pub async fn update_osv_package(
+async fn osv_records<T: DeserializeOwned>(
     client: &HttpClient,
     settings: &Settings,
-    store: &CacheStore,
     ecosystem: &str,
     package: &str,
-) -> Result<usize, NetError> {
+) -> Result<Vec<T>, NetError> {
     let mut collected = Vec::new();
     let mut token: Option<String> = None;
-    let mut complete = false;
     for _ in 0..OSV_MAX_PAGES {
         let body = osv::query_body(ecosystem, package, token.as_deref());
         let response = client.post_json(&settings.sources.osv, body).await?;
@@ -376,7 +376,7 @@ pub async fn update_osv_package(
                 messages::SOURCE_RESPONSE_TOO_LARGE.to_owned(),
             ));
         }
-        let page: OsvResponse =
+        let page: OsvPage<T> =
             serde_json::from_slice(&response.body).map_err(|error| parse_error(&error))?;
         collected.extend(page.vulns);
         match page
@@ -384,26 +384,49 @@ pub async fn update_osv_package(
             .filter(|next| !next.is_empty() && next.len() <= 512)
         {
             Some(next) => token = Some(next),
-            None => {
-                complete = true;
-                break;
-            }
+            None => return Ok(collected),
         }
         client.pause(OSV_PAUSE).await?;
     }
-    if !complete {
-        return Err(NetError::Protocol(messages::osv_incomplete(OSV_MAX_PAGES)));
-    }
-    let count = collected.len();
+    Err(NetError::Protocol(messages::osv_incomplete(OSV_MAX_PAGES)))
+}
+
+pub async fn update_osv_package(
+    client: &HttpClient,
+    settings: &Settings,
+    store: &CacheStore,
+    ecosystem: &str,
+    package: &str,
+) -> Result<usize, NetError> {
     let payload = OsvResponse {
-        vulns: collected,
+        vulns: osv_records(client, settings, ecosystem, package).await?,
         next_page_token: None,
     };
     let bytes = serde_json::to_vec(&payload).map_err(|error| parse_error(&error))?;
     store
         .write_file("osv", &cache::osv_file_name(ecosystem, package), &bytes)
         .map_err(|error| io_error(&error))?;
-    Ok(count)
+    Ok(payload.vulns.len())
+}
+
+pub async fn update_distribution_package(
+    client: &HttpClient,
+    settings: &Settings,
+    store: &CacheStore,
+    family: Family,
+    package: &str,
+) -> Result<usize, NetError> {
+    let feed: Vec<FeedRecord> = osv_records(client, settings, family.name(), package).await?;
+    let records = PackageRecords::build(family, package, &feed);
+    let bytes = serde_json::to_vec(&records).map_err(|error| parse_error(&error))?;
+    store
+        .write_file(
+            cache::DISTRIBUTION,
+            &cache::osv_file_name(family.name(), package),
+            &bytes,
+        )
+        .map_err(|error| io_error(&error))?;
+    Ok(records.cves.len())
 }
 
 pub async fn update_wordpress_extension(
@@ -581,6 +604,7 @@ pub struct RefreshPlan {
     pub osv_packages: Vec<(String, String)>,
     pub eol_slugs: Vec<String>,
     pub wordpress: Vec<(ExtensionKind, String)>,
+    pub distribution: Vec<(Family, String)>,
 }
 
 impl RefreshPlan {
@@ -590,6 +614,7 @@ impl RefreshPlan {
             && self.osv_packages.is_empty()
             && self.eol_slugs.is_empty()
             && self.wordpress.is_empty()
+            && self.distribution.is_empty()
     }
 }
 
@@ -736,9 +761,27 @@ pub async fn refresh_for_scan(
             },
         );
     }
+    for (family, package) in &plan.distribution {
+        if cancel.is_cancelled() {
+            return notes;
+        }
+        notes.push(
+            match update_distribution_package(&client, settings, &store, *family, package).await {
+                Ok(_) => Note::info(
+                    "intel",
+                    &messages::distribution_fetched_on_demand(family.name(), package),
+                ),
+                Err(error) => refresh_failed(
+                    &format!("{}/{}:{package}", cache::DISTRIBUTION, family.name()),
+                    &error,
+                ),
+            },
+        );
+    }
     notes.extend(refresh_wordpress(&client, settings, &store, &plan.wordpress, cancel).await);
     for (name, requested) in [
         (cache::WPVULNERABILITY, !plan.wordpress.is_empty()),
+        (cache::DISTRIBUTION, !plan.distribution.is_empty()),
         ("eol", !plan.eol_slugs.is_empty()),
         ("nvd", !plan.nvd_products.is_empty()),
         ("osv", !plan.osv_packages.is_empty()),
@@ -861,6 +904,45 @@ mod tests {
         assert!(!store.needs_refresh("kev"));
         assert!(!store.needs_refresh("nvd"));
         assert!(store.is_fresh("nvd", &cache::nvd_file_name("php", "php")));
+        let _ = std::fs::remove_dir_all(settings.cache_dir);
+    }
+
+    #[tokio::test]
+    async fn package_records_are_stored_in_reduced_form() {
+        let page = br#"{"vulns":[{"id":"UBUNTU-CVE-2024-0001","published":"2024-01-01T00:00:00Z","details":"long text","affected":[
+            {"package":{"name":"apache2","ecosystem":"Ubuntu:22.04:LTS"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.4.52-1ubuntu4.9"}]}],"versions":["2.4.52-1ubuntu4"]}
+        ]}]}"#;
+        let (base, seen) = serve(vec![("/osv", 200, page.to_vec())]).await;
+        let mut settings = local_settings(&base);
+        settings.sources.osv = base.join("osv").unwrap();
+        let plan = RefreshPlan {
+            distribution: vec![
+                (Family::Ubuntu, "apache2".to_owned()),
+                (Family::Ubuntu, "nginx".to_owned()),
+            ],
+            ..RefreshPlan::default()
+        };
+        assert!(!plan.is_empty());
+        let notes = refresh_for_scan(&settings, &plan, &Cancel::new()).await;
+        assert!(
+            notes.iter().all(|note| note.level == NoteLevel::Info),
+            "{notes:?}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        let store = CacheStore::open(settings.cache_dir.clone()).unwrap();
+        assert!(!store.needs_refresh(cache::DISTRIBUTION));
+        let read = |package: &str| {
+            let bytes = store
+                .read_source(
+                    cache::DISTRIBUTION,
+                    &cache::osv_file_name("Ubuntu", package),
+                )
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("long text"));
+            serde_json::from_slice::<PackageRecords>(&bytes).unwrap()
+        };
+        assert_eq!(read("apache2").cves.len(), 1);
+        assert!(read("nginx").releases.is_empty());
         let _ = std::fs::remove_dir_all(settings.cache_dir);
     }
 

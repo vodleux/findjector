@@ -1,3 +1,5 @@
+use super::counted;
+
 pub const REPORT_SUMMARY: &str = "Summary";
 pub const REPORT_METRIC: &str = "Metric";
 pub const REPORT_VALUE: &str = "Value";
@@ -124,12 +126,13 @@ pub fn report_request_stats(
     calibrated: usize,
 ) -> String {
     format!(
-        "{requests} requests, {failed} failed, {suppressed} soft-404 suppressed, {calibrated} directories calibrated"
+        "{}, {failed} failed, {suppressed} soft-404 suppressed, {calibrated} directories calibrated",
+        counted(requests, "request")
     )
 }
 
 pub fn report_files_analysed(count: usize) -> String {
-    format!("{count} files analysed")
+    format!("{} analysed", counted(count, "file"))
 }
 
 pub fn report_possible_secret(kind: &str, location: &str, masked: &str) -> String {
@@ -145,7 +148,7 @@ pub fn report_content_count(count: usize) -> String {
 }
 
 pub fn report_subdomain_names(count: usize) -> String {
-    format!("{count} names")
+    counted(count, "name")
 }
 
 pub fn report_tls_expiry(not_after: Option<&str>, days: Option<i64>) -> String {
@@ -160,5 +163,9 @@ pub fn report_tls_expiry(not_after: Option<&str>, days: Option<i64>) -> String {
 }
 
 pub fn report_paths_count(count: usize) -> String {
-    format!("{count} paths")
+    counted(count, "path")
+}
+
+pub fn report_ruled_out(distribution: &str, cve: &str, reason: &str) -> String {
+    format!("Ruled out by {distribution} records: {cve} ({reason})")
 }

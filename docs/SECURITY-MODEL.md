@@ -8,7 +8,7 @@ Findjector talks to systems that may be hostile. This document lists what it def
 | --- | --- | --- |
 | Target responses (headers, bodies, redirects, DNS) | Hostile | Size caps, scope checks, sanitisation, linear-time parsing |
 | Passive sources (crt.sh, CertSpotter, Wayback Machine) | Untrusted data | Names and archived URLs filtered to the target scope; names validated as hostnames |
-| Intel feeds (NVD, OSV, KEV, EPSS, Exploit-DB, endoflife.date, WPVulnerability) | Untrusted data from fixed HTTPS endpoints | TLS always verified, size caps, schema validation, CVE identifier validation |
+| Intel feeds (NVD, OSV, KEV, EPSS, Exploit-DB, endoflife.date, WPVulnerability, Debian and Ubuntu package records) | Untrusted data from fixed HTTPS endpoints | TLS always verified, size caps, schema validation, CVE identifier validation |
 | Reports and checkpoints read back (`diff`, `recheck`, `--resume`) | Untrusted files | Size caps, schema version check, every text field re-sanitised, links rebuilt from validated identifiers |
 | External rule files (`--rules`) | Operator supplied | Strict schema, compiled-size limits, same-origin probe paths only |
 | Config file and environment | Operator supplied | Unknown keys rejected, values bounded, API key never logged |
@@ -26,7 +26,7 @@ Findjector talks to systems that may be hostile. This document lists what it def
 - **Discovered names.** Host names found in page text, scripts, headers, redirects and certificates go through the same scope check and address policy as everything else. They are resolved before anything is fetched from them, names that do not resolve are dropped, and the total number of hosts stays under `--max-hosts`.
 - **Certificates.** The peer certificate is parsed by a small bounded DER reader (at most 64 KiB, at most 500 names, no recursion) only to report names, issuer and validity; it plays no part in TLS verification, which rustls performs.
 
-- **Third-party lookups.** Scans and rechecks name the detected products to the intel sources. For WordPress this includes the slug of every plugin and theme found with a version, which goes to WPVulnerability. `--offline` sends nothing.
+- **Third-party lookups.** Scans and rechecks name the detected products to the intel sources. For WordPress this includes the slug of every plugin and theme found with a version, which goes to WPVulnerability, and for Debian and Ubuntu the package name, which goes to OSV without its version. `--offline` sends nothing.
 - **Recheck.** `findjector recheck` builds no client for the target. A report can only select products the rules know and WordPress slugs made of safe characters, and at most 1,000 extensions are looked up in one run.
 
 ## Output safety
@@ -160,4 +160,5 @@ An eighth review read every module again before 0.3.0:
 - Only scan systems you are authorised to test. A domain target includes every subdomain, and some subdomains may point to third-party infrastructure.
 - `--allow-private` lets Findjector reach internal networks from the machine it runs on. Use it only for lab targets.
 - Reports describe a target's weaknesses. Store and share them accordingly.
+- Debian and Ubuntu package records can remove CVEs from the findings. The removed CVEs are listed in the report with the reason, so you can check them.
 - The intel cache decides which CVEs are reported. Protect the cache directory from other users (it is created with mode 0700).

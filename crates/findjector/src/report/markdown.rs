@@ -4,6 +4,7 @@ use crate::intel::nvd::is_valid_cve_id;
 use crate::messages;
 use crate::sanitize::{SafeText, escape_markdown as md};
 
+use super::detail::ruled_out_lines;
 use super::model::{ContentSource, CveFinding, HostReport, ScanReport, Summary, Technology};
 
 const MAX_CONTENT_ROWS: usize = 500;
@@ -252,6 +253,9 @@ fn technology(out: &mut String, tech: &Technology) {
             md(tech.vulnerability_note.as_str())
         ),
     );
+    for text in tech.package.iter().flat_map(ruled_out_lines) {
+        line(out, &format!("- {}", md(&text)));
+    }
     for signal in &tech.signals {
         line(
             out,

@@ -29,6 +29,8 @@ eol = "https://endoflife.date/api/v1/products/"
 wpvulnerability = "https://www.wpvulnerability.net/"
 ```
 
+`osv` serves the front-end library advisories and the Debian and Ubuntu package records.
+
 The KEV default is CISA's official GitHub mirror of the catalog, which CISA keeps in sync with cisa.gov; some networks receive HTTP 403 from cisa.gov itself.
 
 `--profile quick|standard|deep` replaces the request, time and discovery budgets from the file with fixed values; flags such as `--max-requests` still override the profile. A host keeps up to 5,000 URLs, or as many as the request budget when that is higher.

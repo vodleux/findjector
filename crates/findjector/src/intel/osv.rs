@@ -16,12 +16,15 @@ const MAX_EVENTS: usize = 64;
 const MAX_LISTED_VERSIONS: usize = 4_096;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct OsvResponse {
-    #[serde(default)]
-    pub vulns: Vec<OsvVulnerability>,
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+pub struct OsvPage<T> {
+    #[serde(default = "Vec::new")]
+    pub vulns: Vec<T>,
     #[serde(default)]
     pub next_page_token: Option<String>,
 }
+
+pub type OsvResponse = OsvPage<OsvVulnerability>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OsvVulnerability {

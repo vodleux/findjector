@@ -172,7 +172,7 @@ impl CacheStore {
     }
 }
 
-pub const SOURCES: [&str; 7] = [
+pub const SOURCES: [&str; 8] = [
     "nvd",
     "osv",
     "kev",
@@ -180,9 +180,11 @@ pub const SOURCES: [&str; 7] = [
     "exploitdb",
     "eol",
     WPVULNERABILITY,
+    DISTRIBUTION,
 ];
 pub const WPVULNERABILITY: &str = "wpvulnerability";
-const PER_FILE_SOURCES: [&str; 4] = ["nvd", "eol", "osv", WPVULNERABILITY];
+pub const DISTRIBUTION: &str = "distribution";
+const PER_FILE_SOURCES: [&str; 5] = ["nvd", "eol", "osv", WPVULNERABILITY, DISTRIBUTION];
 
 fn is_recent(now: u64, fetched_at: u64) -> bool {
     fetched_at <= now.saturating_add(CLOCK_SKEW_SECONDS)
@@ -245,7 +247,7 @@ pub fn eol_file_name(slug: &str) -> String {
 pub fn stale_threshold(source: &str) -> u64 {
     match source {
         "nvd" => 14,
-        "kev" | "epss" | "osv" | WPVULNERABILITY => 7,
+        "kev" | "epss" | "osv" | WPVULNERABILITY | DISTRIBUTION => 7,
         _ => 30,
     }
 }

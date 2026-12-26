@@ -288,6 +288,7 @@ fn technology(
         lifecycle: None,
         vulnerability_note: SafeText::from_trusted(messages::VERSION_UNKNOWN_NOTE),
         cves_checked: false,
+        package: None,
         findings: Vec::new(),
     }
 }

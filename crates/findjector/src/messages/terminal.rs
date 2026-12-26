@@ -1,3 +1,5 @@
+use super::counted;
+
 pub const VIEW_OVERVIEW: &str = "Overview";
 pub const VIEW_SUBDOMAINS: &str = "Subdomains";
 pub const VIEW_HOSTS: &str = "Hosts";
@@ -36,6 +38,11 @@ pub const VIEW_CVSS: &str = "CVSS";
 pub const VIEW_EPSS: &str = "EPSS";
 pub const VIEW_KEV: &str = "KEV";
 pub const VIEW_EXPLOIT: &str = "Exploit";
+pub const VIEW_DISTRO_FIX: &str = "Distro fix";
+pub const VIEW_FIX_MISSING: &str = "missing";
+pub const VIEW_FIX_NONE_YET: &str = "none yet";
+pub const VIEW_FIX_POSSIBLE: &str = "possible";
+pub const VIEW_FIX_NOT_LISTED: &str = "not listed";
 pub const VIEW_SEVERITY: &str = "Severity";
 pub const VIEW_FINDING: &str = "Finding";
 pub const VIEW_URL: &str = "URL";
@@ -68,6 +75,7 @@ pub const VIEW_METRIC_EXPOSURES: &str = "Exposures";
 pub const VIEW_METRIC_POSTURE: &str = "Posture";
 pub const VIEW_METRIC_TAKEOVERS: &str = "Takeovers";
 pub const VIEW_METRIC_SECRETS: &str = "JS secrets";
+pub const VIEW_METRIC_RULED_OUT: &str = "CVEs ruled out";
 
 pub const VIEW_FIELD: &str = "Field";
 pub const VIEW_TLS_SUBJECT: &str = "TLS subject";
@@ -82,6 +90,10 @@ pub const VIEW_NO: &str = "no";
 pub const VIEW_DETAILS_HINT: &str = "click a host to expand its full record";
 
 pub const VIEW_NONE: &str = "—";
+
+pub fn view_hidden_columns(names: &str) -> String {
+    format!("hidden at this width: {names}")
+}
 pub const VIEW_UNKNOWN: &str = "unknown";
 pub const VIEW_NOT_CHECKED: &str = "not checked";
 pub const VIEW_END_OF_LIFE: &str = "end of life";
@@ -95,7 +107,10 @@ pub fn view_caption(target: &str, duration: &str) -> String {
 }
 
 pub fn recheck_caption(target: &str, scanned: &str, cves: usize) -> String {
-    format!("{target} · scanned {scanned} · {cves} potential CVEs now")
+    format!(
+        "{target} · scanned {scanned} · {} now",
+        counted(cves, "potential CVE")
+    )
 }
 
 pub fn view_behind(services: &str) -> String {
@@ -124,11 +139,11 @@ pub fn view_wildcard(suppressed: usize) -> String {
 }
 
 pub fn view_host_count(count: usize) -> String {
-    format!("{count} hosts")
+    counted(count, "host")
 }
 
 pub fn view_hosts_list(count: usize, names: &str) -> String {
-    format!("{count} hosts: {names}")
+    format!("{}: {names}", counted(count, "host"))
 }
 
 pub fn view_kev_count(cves: usize, kev: usize) -> String {
@@ -160,5 +175,5 @@ pub fn view_tables_caption(found: usize, resolved: usize, live: usize) -> String
 }
 
 pub fn view_records_caption(count: usize) -> String {
-    format!("{count} records")
+    counted(count, "record")
 }

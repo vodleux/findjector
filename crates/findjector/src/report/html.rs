@@ -189,6 +189,8 @@ pub fn render(report: &ScanReport) -> String {
 mod tests {
     use super::*;
     use crate::report::fixtures;
+    use crate::report::model::RuledOutCve;
+    use crate::sanitize::SafeText;
 
     #[test]
     fn hostile_strings_are_escaped_and_no_script_can_run() {
@@ -212,5 +214,23 @@ mod tests {
         assert!(text.contains("╭"));
         assert!(text.contains("■ Overview"));
         assert!(text.contains("<pre>"));
+    }
+
+    #[test]
+    fn long_lists_of_ruled_out_cves_are_complete() {
+        let mut report = fixtures::report();
+        let package = report.hosts[0].technologies[0].package.as_mut().unwrap();
+        package.ruled_out = (1..=60)
+            .map(|number| RuledOutCve {
+                cve: SafeText::from_trusted(&format!("CVE-2020-{number:04}")),
+                reason: SafeText::from_trusted("Ubuntu 22.04: not affected"),
+            })
+            .collect();
+        let html = render(&report);
+        let markdown = crate::report::markdown::render(&report);
+        for number in 1..=60 {
+            let id = format!("CVE-2020-{number:04}");
+            assert!(html.contains(&id) && markdown.contains(&id), "{id}");
+        }
     }
 }

@@ -5,7 +5,8 @@ use crate::sanitize::SafeText;
 use crate::terminal::{Cell, Column, Table, Tone};
 
 use super::model::{
-    ContentKind, CveFinding, HostReport, ScanReport, Severity, TakeoverStatus, Technology,
+    ContentKind, CveFinding, DistributionPackage, HostReport, ScanReport, Severity, TakeoverStatus,
+    Technology,
 };
 
 const MAX_CONTENT_ROWS: usize = 1_000;
@@ -114,6 +115,16 @@ fn host_facts(host: &HostReport) -> Table {
     table
 }
 
+pub fn ruled_out_lines(package: &DistributionPackage) -> impl Iterator<Item = String> {
+    package.ruled_out.iter().map(|entry| {
+        messages::report_ruled_out(
+            package.distribution.as_str(),
+            entry.cve.as_str(),
+            entry.reason.as_str(),
+        )
+    })
+}
+
 fn technology_evidence(tech: &Technology) -> Vec<String> {
     let mut lines = vec![format!(
         "{}: {} · {}",
@@ -156,6 +167,7 @@ fn technology_evidence(tech: &Technology) -> Vec<String> {
         messages::REPORT_ASSESSMENT,
         tech.vulnerability_note.as_str()
     ));
+    lines.extend(tech.package.iter().flat_map(ruled_out_lines));
     for signal in &tech.signals {
         lines.push(format!(
             "{} ({}): {} {} {}",

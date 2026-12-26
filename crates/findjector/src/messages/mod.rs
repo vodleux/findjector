@@ -4,10 +4,17 @@ mod terminal;
 pub use report::*;
 pub use terminal::*;
 
+use std::fmt::Display;
 use std::net::IpAddr;
 use std::path::Path;
 
 use crate::scope::AddressClass;
+
+pub fn counted(count: impl Display, noun: &str) -> String {
+    let count = count.to_string();
+    let plural = if count == "1" { "" } else { "s" };
+    format!("{count} {noun}{plural}")
+}
 
 pub const PRODUCT_NAME: &str = "Findjector";
 pub const PRODUCT_URL: &str = "https://findjector.com";
@@ -88,8 +95,10 @@ pub const CLI_DIFF_BEFORE: &str = "Older JSON report";
 pub const CLI_DIFF_AFTER: &str = "Newer JSON report";
 pub const CLI_DIFF_JSON: &str = "Print the difference as JSON instead of Markdown";
 pub const CLI_RECHECK_ABOUT: &str = "Match the versions in a JSON report against current vulnerability data, without contacting the target";
-pub const CLI_RECHECK_USAGE: &str = "findjector recheck [OPTIONS] <REPORT>";
-pub const CLI_RECHECK_REPORT: &str = "JSON report written by an earlier scan";
+pub const CLI_RECHECK_USAGE: &str = "findjector recheck [OPTIONS] <REPORT>...";
+pub const CLI_RECHECK_REPORT: &str = "JSON reports written by earlier scans";
+pub const CLI_RECHECK_IN_PLACE: &str =
+    "Replace each JSON report with the rechecked one, so the next recheck lists only later changes";
 pub const CLI_RECHECK_FAIL_ON_NEW: &str =
     "Exit with code 3 when a CVE is new or has been added to CISA KEV since the report";
 pub const CLI_RULES_ABOUT: &str = "List or validate fingerprint rules";
@@ -272,11 +281,14 @@ pub fn subdomain_candidates_capped(found: usize, limit: usize) -> String {
 }
 
 pub fn discovery_round(round: usize, names: usize) -> String {
-    format!("round {round}: resolving {names} names referenced by live hosts and certificates")
+    format!(
+        "round {round}: resolving {} referenced by live hosts and certificates",
+        counted(names, "name")
+    )
 }
 
 pub fn subdomain_dns_failures(count: usize) -> String {
-    format!("DNS failed for {count} subdomains")
+    format!("DNS failed for {}", counted(count, "subdomain"))
 }
 
 pub fn subdomain_wildcard_detected(suppressed: usize) -> String {
@@ -361,7 +373,8 @@ pub fn content_url_cap_reached(limit: usize) -> String {
 
 pub fn content_throttled(count: usize) -> String {
     format!(
-        "the host rate-limited or failed {count} requests (HTTP 429/502/503/504); results may be incomplete, consider a lower --rate"
+        "the host rate-limited or failed {} (HTTP 429/502/503/504); results may be incomplete, consider a lower --rate",
+        counted(count, "request")
     )
 }
 
@@ -385,6 +398,15 @@ pub const SCAN_INTERRUPTED: &str = "scan interrupted by user";
 pub const RECHECK_STOPPING: &str =
     "stopping without writing a report; press Ctrl-C again to quit now";
 pub const RECHECK_INTERRUPTED: &str = "recheck interrupted; no report was written";
+
+pub const RECHECK_NEEDS_OUTPUT_DIR: &str =
+    "with more than one report, use --output-dir or --in-place instead of single report files";
+
+pub fn recheck_same_target(target: &str) -> String {
+    format!(
+        "two of the reports are for {target} and would overwrite each other in --output-dir; use --in-place or separate directories"
+    )
+}
 
 pub fn recheck_versions_note(scanned: &str) -> String {
     format!(
@@ -422,6 +444,10 @@ pub fn update_nvd_progress(position: usize, total: usize, vendor: &str, product:
 
 pub fn osv_fetched_on_demand(ecosystem: &str, package: &str) -> String {
     format!("fetched OSV advisories for {ecosystem}:{package}")
+}
+
+pub fn distribution_fetched_on_demand(distribution: &str, package: &str) -> String {
+    format!("fetched {distribution} package records for {package}")
 }
 
 pub fn osv_incomplete(pages: usize) -> String {
@@ -488,6 +514,90 @@ pub const CVE_FOUND_NOTE: &str =
 pub const CVE_DISTRO_NOTE: &str = "upstream version falls inside NVD affected ranges, but distribution packages often backport fixes; verify with the vendor advisory";
 pub const CAVEAT_BACKPORT: &str =
     "distribution package: fixes may be backported without changing the upstream version";
+pub const PACKAGE_UNPATCHED: &str = "without the fix";
+pub const PACKAGE_UNDETERMINED: &str = "possibly fixed by an update";
+pub const PACKAGE_NOT_LISTED: &str = "not listed by the distribution";
+pub const PACKAGE_RULED_OUT: &str = "ruled out";
+
+pub fn package_records_missing(distribution: &str, package: &str) -> String {
+    format!("{distribution} package records for {package} are not cached")
+}
+
+pub fn package_label(
+    name: &str,
+    installed: Option<&str>,
+    distribution: &str,
+    releases: &[&str],
+) -> String {
+    let package = installed.map_or_else(
+        || format!("package {name}"),
+        |version| format!("package {name} {version}"),
+    );
+    format!("{package} on {distribution} {}", releases.join(" or "))
+}
+
+pub fn package_assessment(
+    label: &str,
+    counts: &[(usize, &str)],
+    newest: &[(&str, &str)],
+) -> String {
+    let parts: Vec<String> = counts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, text)| format!("{count} {text}"))
+        .collect();
+    let mut output = if parts.is_empty() {
+        format!("{label}: no NVD or OSV record matches")
+    } else {
+        format!("{label}: {}", parts.join(", "))
+    };
+    if !newest.is_empty() {
+        let versions: Vec<String> = match newest {
+            [(_, version)] => vec![(*version).to_owned()],
+            several => several
+                .iter()
+                .map(|(release, version)| format!("{version} ({release})"))
+                .collect(),
+        };
+        output.push_str(&format!(
+            "; all available fixes are in {} or later",
+            versions.join(", ")
+        ));
+    }
+    output
+}
+
+pub const RELEASE_NOT_AFFECTED: &str = "not affected";
+pub const RELEASE_WITHOUT_RECORD: &str = "no record";
+
+pub fn release_fixed_in(version: &str, paid: bool) -> String {
+    let channel = if paid { " with Ubuntu Pro" } else { "" };
+    format!("fixed in {version}{channel}")
+}
+
+pub fn release_without_fix(unimportant: bool) -> String {
+    let rating = if unimportant {
+        " (rated unimportant)"
+    } else {
+        ""
+    };
+    format!("no fixed package{rating}")
+}
+
+pub fn caveat_unpatched(releases: &str) -> String {
+    format!("the detected package does not contain the fix ({releases})")
+}
+
+pub fn caveat_undetermined(releases: &str) -> String {
+    format!("a package update may already have fixed this ({releases})")
+}
+
+pub fn caveat_not_listed(distribution: &str, package: &str) -> String {
+    format!(
+        "{distribution} tracks {package} but does not list this CVE for it, so the package may not be affected"
+    )
+}
+
 pub const CAVEAT_UNANALYSED: &str = "NVD has not finished analysing this record";
 
 pub fn target_public_suffix(name: &str) -> String {
@@ -628,6 +738,12 @@ pub fn rule_bad_label(id: &str) -> String {
     format!("product {id:?} has an invalid name or category")
 }
 
+pub fn rule_bad_source_package(text: &str) -> String {
+    format!(
+        "invalid source package {text:?}; expected a lower-case package name, optionally with {{major}} and {{minor}}"
+    )
+}
+
 pub fn rule_bad_osv(text: &str) -> String {
     format!("invalid OSV package {text:?}; expected ecosystem:name with a supported ecosystem")
 }
@@ -683,7 +799,10 @@ pub fn report_rows_truncated(limit: usize) -> String {
 }
 
 pub fn resume_loaded(hosts: usize) -> String {
-    format!("resuming from checkpoint: {hosts} hosts already finished")
+    format!(
+        "resuming from checkpoint: {} already finished",
+        counted(hosts, "host")
+    )
 }
 
 pub fn resume_load_failed(detail: &str) -> String {
@@ -711,11 +830,15 @@ pub fn hosts_capped(found: usize, limit: usize) -> String {
 }
 
 pub fn probing_hosts(count: usize) -> String {
-    format!("checking {count} hosts for live web origins")
+    format!("checking {} for live web origins", counted(count, "host"))
 }
 
 pub fn host_finished(requests: &str, records: usize, seconds: u64) -> String {
-    format!("{requests} requests · {records} paths · {seconds}s")
+    format!(
+        "{} · {} · {seconds}s",
+        counted(requests, "request"),
+        counted(records, "path")
+    )
 }
 
 pub fn subdomain_stage(domain: &str, passive: bool) -> String {
@@ -731,7 +854,7 @@ pub fn item_finished(name: &str, summary: &str) -> String {
 }
 
 pub fn live_requests(count: &str) -> String {
-    format!("{count} requests")
+    counted(count, "request")
 }
 
 pub fn stage_label(key: &str) -> &'static str {

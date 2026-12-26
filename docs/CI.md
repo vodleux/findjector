@@ -19,7 +19,7 @@ Findjector can run on a schedule against systems you own and fail the job when s
 | `critical` | A CVE listed in CISA KEV, or with CVSS 9.0 or higher |
 | `high` | A CVE with CVSS 7.0 or higher, a high-severity exposure or posture finding, a published secret in JavaScript, a likely takeover |
 | `medium` | A CVE with CVSS 4.0 or higher or without a score, a medium-severity exposure or posture finding, a possible takeover |
-| `low` | Any other CVE, low-severity exposure or posture finding |
+| `low` | Any other CVE, a CVE the distribution does not list for its package, low-severity exposure or posture finding |
 
 Informational posture findings never fail a run.
 
@@ -44,7 +44,7 @@ jobs:
       contents: read
       security-events: write
     env:
-      VERSION: v0.3.0
+      VERSION: v0.4.0
       FINDJECTOR_NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
     steps:
       - name: Install Findjector
@@ -79,13 +79,34 @@ findjector diff previous/findjector-example.com.json reports/findjector-example.
 
 The job then fails only when the new report adds a CVE finding, an exposure, a posture finding or a takeover candidate.
 
-Between scans, check the last report against current vulnerability data. This sends no request to the target:
+## Daily recheck
+
+New CVEs are published every day, also for software that has not changed. Between scans, check the last reports against current vulnerability data. This sends no request to the targets:
 
 ```sh
-findjector -q recheck reports/findjector-example.com.json --fail-on-new
+findjector recheck reports/*.json --in-place --fail-on-new
 ```
 
-The job fails when a CVE has been published for a version in that report, or when CISA has added one of its CVEs to KEV.
+The exit code is `3` when a CVE has been published for a version in one of the reports, or when CISA has added one of their CVEs to KEV. `--in-place` replaces each JSON report with the rechecked one, so the next run reports only what changed since. Without it, the same CVE is reported every day until the next scan.
+
+### On GitHub Actions
+
+[`examples/github-actions/recheck.yml`](../examples/github-actions/recheck.yml) is a complete workflow. Copy it to `.github/workflows/recheck.yml` in a **private** repository and commit the JSON reports of your scans to `reports/`. Every day it
+
+1. stops if the repository is public, because reports describe weaknesses,
+2. installs a pinned release after verifying its build provenance,
+3. rechecks every report and writes the result to the job summary,
+4. fails when something is new, so GitHub notifies you, and commits the updated reports.
+
+An NVD API key in the `NVD_API_KEY` secret is optional; it makes downloads from NVD faster.
+
+### With cron
+
+This line mails the output only when something is new or the recheck failed:
+
+```
+23 5 * * * out="$(findjector recheck "$HOME"/reports/*.json --in-place --fail-on-new 2>&1)" || echo "$out"
+```
 
 ## Many targets
 

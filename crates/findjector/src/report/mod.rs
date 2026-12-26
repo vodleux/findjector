@@ -76,6 +76,9 @@ fn severity_level(severity: Severity) -> Option<FailLevel> {
 }
 
 fn cve_level(finding: &CveFinding) -> FailLevel {
+    if finding.is_unlisted() {
+        return FailLevel::Low;
+    }
     if finding.known_exploited.is_some() {
         return FailLevel::Critical;
     }
@@ -200,6 +203,7 @@ pub fn compute_summary(report: &ScanReport) -> Summary {
     let mut cves = BTreeSet::new();
     let mut known_exploited = BTreeSet::new();
     let mut public_exploit = BTreeSet::new();
+    let mut ruled_out = BTreeSet::new();
     for host in &report.hosts {
         summary.content_records = summary.content_records.saturating_add(host.content.len());
         summary.exposures = summary.exposures.saturating_add(host.exposures.len());
@@ -226,6 +230,14 @@ pub fn compute_summary(report: &ScanReport) -> Summary {
             if tech.lifecycle.as_ref().is_some_and(|life| life.end_of_life) {
                 end_of_life.insert(release);
             }
+            if let Some(package) = &tech.package {
+                ruled_out.extend(
+                    package
+                        .ruled_out
+                        .iter()
+                        .map(|entry| (entry.cve.as_str(), release)),
+                );
+            }
             for finding in &tech.findings {
                 let key = (finding.cve.as_str(), release);
                 cves.insert(key);
@@ -244,6 +256,7 @@ pub fn compute_summary(report: &ScanReport) -> Summary {
     summary.potential_cves = cves.len();
     summary.known_exploited_cves = known_exploited.len();
     summary.cves_with_public_exploit = public_exploit.len();
+    summary.ruled_out_cves = ruled_out.len();
     summary.edge_services = edge.into_iter().collect();
     summary
 }
@@ -286,6 +299,15 @@ pub mod fixtures {
             }],
             match_evidence: SafeText::from_trusted("range"),
             caveats: vec![SafeText::from_trusted("caveat")],
+            package_fix: Some(PackageFix {
+                status: PackageFixStatus::Undetermined,
+                releases: vec![ReleaseFix {
+                    release: hostile.clone(),
+                    state: ReleaseFixState::PerhapsFixed,
+                    fixed_in: Some(hostile.clone()),
+                    paid: true,
+                }],
+            }),
         };
         let technology = Technology {
             product: "php".to_owned(),
@@ -310,6 +332,16 @@ pub mod fixtures {
             }),
             vulnerability_note: SafeText::from_trusted("note"),
             cves_checked: true,
+            package: Some(DistributionPackage {
+                distribution: hostile.clone(),
+                name: hostile.clone(),
+                releases: vec![hostile.clone()],
+                installed: Some(hostile.clone()),
+                ruled_out: vec![RuledOutCve {
+                    cve: SafeText::from_trusted("CVE-2024-0001"),
+                    reason: hostile.clone(),
+                }],
+            }),
             findings: vec![finding],
         };
         let host = HostReport {
@@ -425,6 +457,14 @@ mod tests {
         report.subdomains.takeovers.clear();
         assert_eq!(worst_level(&report), Some(FailLevel::Medium));
         for host in &mut report.hosts {
+            host.posture.clear();
+        }
+        let mut unlisted = report.clone();
+        let finding = &mut unlisted.hosts[0].technologies[0].findings[0];
+        finding.package_fix.as_mut().unwrap().status = model::PackageFixStatus::NotListed;
+        assert_eq!(worst_level(&unlisted), Some(FailLevel::Low));
+        report.hosts[0].posture = fixtures::report().hosts[0].posture.clone();
+        for host in &mut report.hosts {
             host.technologies.clear();
         }
         assert_eq!(worst_level(&report), Some(FailLevel::Low));
@@ -439,6 +479,7 @@ mod tests {
         let report = fixtures::report();
         assert_eq!(report.summary.potential_cves, 1);
         assert_eq!(report.summary.known_exploited_cves, 1);
+        assert_eq!(report.summary.ruled_out_cves, 1);
         assert_eq!(report.summary.cves_with_public_exploit, 1);
         assert_eq!(report.summary.end_of_life_products, 1);
         assert_eq!(report.summary.exposures, 1);
@@ -483,6 +524,12 @@ mod tests {
         let terminal = view::render(&report, 160, false).join("\n");
         assert!(positions(&terminal).is_sorted());
         assert!(positions(&html::render(&report)).is_sorted());
+        for finding in report.hosts[0].technologies[1].findings.iter_mut().take(1) {
+            finding.package_fix.as_mut().unwrap().status = model::PackageFixStatus::NotListed;
+        }
+        let terminal = view::render(&report, 160, false).join("\n");
+        let found = positions(&terminal);
+        assert!(found.first() > found.last(), "{terminal}");
     }
 
     #[test]
@@ -538,11 +585,12 @@ mod tests {
         let mut value: serde_json::Value =
             serde_json::from_str(&to_json(&report).unwrap()).unwrap();
         fn poison(value: &mut serde_json::Value, key: &str) {
-            const ENUMS: [&str; 6] = [
+            const ENUMS: [&str; 7] = [
                 "kind",
                 "level",
                 "confidence",
                 "severity",
+                "state",
                 "status",
                 "sources",
             ];

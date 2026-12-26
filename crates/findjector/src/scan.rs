@@ -20,6 +20,7 @@ use crate::fingerprint::{self, Collector, wordpress};
 use crate::intel::Assessment;
 use crate::intel::IntelStore;
 use crate::intel::cache;
+use crate::intel::distro;
 use crate::intel::update::{self, RefreshPlan, Source, refresh_for_scan};
 use crate::messages;
 use crate::net::dns::DnsResolver;
@@ -288,6 +289,7 @@ fn outdated_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> 
     let mut osv = BTreeSet::new();
     let mut slugs = BTreeSet::new();
     let mut extensions = BTreeSet::new();
+    let mut packages = BTreeSet::new();
     for technology in hosts.iter().flat_map(|host| host.technologies.iter()) {
         if let Some((kind, slug)) = wordpress::parse_product(&technology.product) {
             if technology.version.is_some() {
@@ -304,9 +306,9 @@ fn outdated_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> 
         else {
             continue;
         };
-        if technology.version.is_none() {
+        let Some(version) = technology.version.as_ref().map(SafeText::as_str) else {
             continue;
-        }
+        };
         if let Some(slug) = &product.eol
             && !store.has_fresh_eol(slug)
         {
@@ -324,6 +326,12 @@ fn outdated_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> 
                     osv.insert((ecosystem.clone(), package.clone()));
                 }
             }
+            if let Some(banner) = distro::identify(version, &technology.signals)
+                && let Some(package) = product.source_package(version)
+                && !store.has_fresh_distribution(banner.family, &package)
+            {
+                packages.insert((banner.family, package));
+            }
         }
     }
     let feeds = [Source::Kev, Source::Epss, Source::ExploitDb]
@@ -336,6 +344,7 @@ fn outdated_intel(hosts: &[HostReport], rules: &RuleSet, store: &IntelStore) -> 
         osv_packages: osv.into_iter().collect(),
         eol_slugs: slugs.into_iter().collect(),
         wordpress: extensions.into_iter().collect(),
+        distribution: packages.into_iter().collect(),
     }
 }
 
@@ -351,11 +360,13 @@ pub(crate) fn assess_technology(
     let product = rules
         .find(&technology.product)
         .and_then(|index| rules.product(index))?;
+    let banner = version.and_then(|version| distro::identify(version, &technology.signals));
     Some(store.assess(
         product,
         version,
         technology.confidence,
         technology.distribution_hint.is_some(),
+        banner.as_ref(),
     ))
 }
 
@@ -371,6 +382,7 @@ fn enrich(hosts: &mut [HostReport], rules: &RuleSet, store: &IntelStore) {
         technology.lifecycle = assessment.lifecycle;
         technology.vulnerability_note = assessment.vulnerability_note;
         technology.cves_checked = assessment.cves_checked;
+        technology.package = assessment.package;
         technology.findings = assessment.findings;
     }
 }
@@ -717,6 +729,7 @@ pub(crate) async fn refresh_intel(
                         (refresh.osv_packages.len(), "osv"),
                         (refresh.eol_slugs.len(), "eol"),
                         (refresh.wordpress.len(), cache::WPVULNERABILITY),
+                        (refresh.distribution.len(), cache::DISTRIBUTION),
                     ],
                 ),
             );

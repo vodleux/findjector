@@ -44,6 +44,16 @@ Each technology contains its version, `confidence` and the reason for it, every 
 
 Each finding contains the CVE identifier (or the OSV advisory identifier, or a `WPV-` identifier derived from the WPVulnerability record, when there is no CVE), a statement, the summary, CVSS, CISA KEV data, EPSS, Exploit-DB references, the exact NVD configuration and range, the OSV advisory or the WPVulnerability range that matched, and caveats. CVSS for OSV advisories is computed from their CVSS 3.x vector.
 
+When a banner names Debian or Ubuntu and the version belongs to one of their releases, the technology has a `package` object: `distribution`, `name`, the possible `releases`, the exact `installed` version if the banner shows it, and `ruled_out`, the CVEs the distribution's records exclude with the reason. Each remaining finding then has `package_fix`:
+
+| `status` | Meaning |
+| --- | --- |
+| `unpatched` | The detected package does not contain the fix |
+| `undetermined` | A package update may already have fixed it |
+| `not_listed` | The distribution tracks the package but does not list this CVE for it |
+
+`package_fix.releases` gives the details per release: `state` (`unfixed`, `perhaps_fixed`, `fixed`, `not_affected`, `no_record`), `fixed_in`, and `paid` when the fix needs Ubuntu Pro. `summary.ruled_out_cves` counts the excluded CVEs. In SARIF, `not_listed` findings have the level `note`.
+
 A site can load several versions of one JavaScript library; each version is then a separate entry in `technologies`.
 
 ## Diff
@@ -62,9 +72,10 @@ The diff lists added and removed subdomains, live hosts, content, technologies, 
 findjector recheck report.json
 findjector recheck report.json -o reports/ --fail-on-new
 findjector recheck report.json --offline
+findjector recheck reports/*.json --in-place --fail-on-new
 ```
 
-A recheck takes each product and version from the report, refreshes outdated vulnerability data as a scan does and matches again. Everything the scan observed (hosts, paths, versions, exposures) is copied unchanged, and `started_at` still names the scan. Reports written with `-o` are named `findjector-<target>-recheck.<ext>`, so the original is kept.
+A recheck takes each product and version from the report, refreshes outdated vulnerability data as a scan does and matches again. Everything the scan observed (hosts, paths, versions, exposures) is copied unchanged, and `started_at` still names the scan. Reports written with `-o` are named `findjector-<target>-recheck.<ext>`, so the original is kept. `--in-place` replaces the JSON report itself instead, which makes the next recheck list only later changes; see [CI.md](CI.md) for a daily recheck. Several reports can be given at once. A report that cannot be read is an error, and the others are still rechecked.
 
 When the data for a product cannot be loaded, or only part of it is available, its earlier results are kept and a warning names the product. Findings are never dropped for lack of data. Products from custom rules need the same `--rules` as the scan.
 

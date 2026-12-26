@@ -10,10 +10,14 @@ use crate::terminal::{Cell, Column, Table, Tone};
 
 use super::host_rank;
 use super::model::{
-    Confidence, ContentKind, ContentRecord, ContentSource, CveFinding, HostReport, ScanReport,
-    Severity, SubdomainSource, TakeoverStatus, Technology,
+    Confidence, ContentKind, ContentRecord, ContentSource, CveFinding, HostReport,
+    PackageFixStatus, ScanReport, Severity, SubdomainSource, TakeoverStatus, Technology,
 };
 
+const HIDE_FIRST: u8 = 4;
+const HIDE_SECOND: u8 = 3;
+const HIDE_THIRD: u8 = 2;
+const HIDE_LAST: u8 = 1;
 const MAX_SUBDOMAIN_ROWS: usize = 60;
 const MAX_TECHNOLOGY_ROWS: usize = 40;
 const MAX_CVE_ROWS: usize = 30;
@@ -215,6 +219,13 @@ fn kind_label(kind: ContentKind) -> &'static str {
     }
 }
 
+fn hosts_column(report: &ScanReport, min: usize) -> Column {
+    let single = report.hosts.len() <= 1;
+    Column::flexible(messages::VIEW_HOSTS_COLUMN, min)
+        .shrink_first()
+        .optional(if single { HIDE_SECOND } else { HIDE_LAST })
+}
+
 fn addresses_text(addresses: &[String]) -> String {
     match addresses.split_first() {
         None => String::new(),
@@ -372,6 +383,10 @@ fn overview(report: &ScanReport) -> Option<Table> {
     for (label, value, tone) in extras {
         cells.push(Cell::plain(label));
         cells.push(count_cell(value, tone));
+    }
+    if summary.ruled_out_cves > 0 {
+        cells.push(Cell::plain(messages::VIEW_METRIC_RULED_OUT));
+        cells.push(count_cell(summary.ruled_out_cves, Tone::Good));
     }
     table.push(cells);
     Some(table)
@@ -563,9 +578,11 @@ fn technologies(report: &ScanReport, full: bool) -> Option<Table> {
         vec![
             Column::flexible(messages::VIEW_TECHNOLOGY, 20).keep(),
             Column::flexible(messages::VIEW_VERSION, 7).keep(),
-            Column::flexible(messages::VIEW_CATEGORY, 8).shrink_first(),
-            Column::fixed(messages::VIEW_CONFIDENCE),
-            Column::flexible(messages::VIEW_HOSTS_COLUMN, 8).shrink_first(),
+            Column::flexible(messages::VIEW_CATEGORY, 8)
+                .shrink_first()
+                .optional(HIDE_FIRST),
+            Column::fixed(messages::VIEW_CONFIDENCE).optional(HIDE_THIRD),
+            hosts_column(report, 8),
             Column::fixed(messages::VIEW_CVES).right(),
             Column::fixed(messages::VIEW_STATUS),
         ],
@@ -637,6 +654,22 @@ fn cvss_cell(finding: &CveFinding) -> Cell {
     .signal()
 }
 
+fn distro_fix_cell(finding: &CveFinding) -> Cell {
+    let Some(fix) = &finding.package_fix else {
+        return Cell::dim(messages::VIEW_NONE);
+    };
+    match fix.status {
+        PackageFixStatus::Unpatched
+            if fix.releases.iter().all(|entry| entry.fixed_in.is_none()) =>
+        {
+            Cell::new(messages::VIEW_FIX_NONE_YET, Tone::Warn).signal()
+        }
+        PackageFixStatus::Unpatched => Cell::new(messages::VIEW_FIX_MISSING, Tone::Bad).signal(),
+        PackageFixStatus::Undetermined => Cell::plain(messages::VIEW_FIX_POSSIBLE),
+        PackageFixStatus::NotListed => Cell::dim(messages::VIEW_FIX_NOT_LISTED),
+    }
+}
+
 fn vulnerabilities(report: &ScanReport, full: bool) -> Option<Table> {
     vulnerability_table(report, full, messages::VIEW_VULNERABILITIES, &|_, _, _| {
         true
@@ -676,18 +709,24 @@ fn vulnerability_table(
     ordered.sort_by(|(left, left_product, _), (right, right_product, _)| {
         finding_priority(left, right).then_with(|| left_product.cmp(right_product))
     });
-    let mut table = Table::new(
-        title,
-        vec![
-            Column::fixed(messages::VIEW_CVE),
-            Column::flexible(messages::VIEW_PRODUCT, 12).keep(),
-            Column::fixed(messages::VIEW_CVSS),
-            Column::fixed(messages::VIEW_EPSS).right(),
-            Column::fixed(messages::VIEW_KEV),
-            Column::fixed(messages::VIEW_EXPLOIT),
-            Column::flexible(messages::VIEW_HOSTS_COLUMN, 8).shrink_first(),
-        ],
-    );
+    let mut columns = vec![
+        Column::fixed(messages::VIEW_CVE),
+        Column::flexible(messages::VIEW_PRODUCT, 12).keep(),
+        Column::fixed(messages::VIEW_CVSS),
+        Column::fixed(messages::VIEW_EPSS)
+            .right()
+            .optional(HIDE_LAST),
+        Column::fixed(messages::VIEW_KEV),
+        Column::fixed(messages::VIEW_EXPLOIT).optional(HIDE_THIRD),
+    ];
+    let packaged = ordered
+        .iter()
+        .any(|(finding, _, _)| finding.package_fix.is_some());
+    if packaged {
+        columns.push(Column::fixed(messages::VIEW_DISTRO_FIX));
+    }
+    columns.push(hosts_column(report, 8));
+    let mut table = Table::new(title, columns);
     for (finding, product, hosts) in ordered.iter().take(cap(MAX_CVE_ROWS, full)) {
         let epss = finding.epss.as_ref().map_or_else(
             || Cell::dim(messages::VIEW_NONE),
@@ -711,7 +750,7 @@ fn vulnerability_table(
         } else {
             Cell::new(&finding.exploit_references.len().to_string(), Tone::Bad)
         };
-        table.push(vec![
+        let mut cells = vec![
             if is_valid_cve_id(finding.cve.as_str()) {
                 Cell::new(finding.cve.as_str(), Tone::Bold).link(&format!(
                     "https://nvd.nist.gov/vuln/detail/{}",
@@ -725,8 +764,12 @@ fn vulnerability_table(
             epss,
             kev,
             exploit,
-            Cell::plain(&hosts_text(hosts, &domain, full)),
-        ]);
+        ];
+        if packaged {
+            cells.push(distro_fix_cell(finding));
+        }
+        cells.push(Cell::plain(&hosts_text(hosts, &domain, full)));
+        table.push(cells);
     }
     overflow(&mut table, ordered.len(), cap(MAX_CVE_ROWS, full));
     Some(table)
@@ -760,7 +803,7 @@ fn exposures(report: &ScanReport, full: bool) -> Option<Table> {
             Column::flexible(messages::VIEW_FINDING, 20).keep(),
             Column::fixed(messages::VIEW_PATH),
             Column::fixed(messages::VIEW_HTTP).right(),
-            Column::flexible(messages::VIEW_HOSTS_COLUMN, 10).shrink_first(),
+            hosts_column(report, 10),
         ],
     );
     for ((_, title, path), (severity, status, hosts)) in &groups {
@@ -820,7 +863,7 @@ fn posture(report: &ScanReport, full: bool) -> Option<Table> {
         vec![
             Column::fixed(messages::VIEW_SEVERITY),
             Column::flexible(messages::VIEW_FINDING, 24).keep(),
-            Column::flexible(messages::VIEW_HOSTS_COLUMN, 16).shrink_first(),
+            hosts_column(report, 16),
         ],
     );
     for ((_, title), (severity, hosts)) in groups.iter().take(cap(MAX_POSTURE_ROWS, full)) {
@@ -858,11 +901,21 @@ fn path_overview(report: &ScanReport, full: bool) -> Option<Table> {
         vec![
             Column::flexible(messages::VIEW_HOST, 14),
             Column::fixed(messages::VIEW_PATHS_COLUMN).right(),
-            Column::fixed(messages::VIEW_PAGES).right(),
-            Column::fixed(messages::VIEW_DIRECTORIES).right(),
-            Column::fixed(messages::VIEW_FILES).right(),
-            Column::fixed(messages::VIEW_ASSETS).right(),
-            Column::fixed(messages::VIEW_BLOCKED).right(),
+            Column::fixed(messages::VIEW_PAGES)
+                .right()
+                .optional(HIDE_LAST),
+            Column::fixed(messages::VIEW_DIRECTORIES)
+                .right()
+                .optional(HIDE_THIRD),
+            Column::fixed(messages::VIEW_FILES)
+                .right()
+                .optional(HIDE_SECOND),
+            Column::fixed(messages::VIEW_ASSETS)
+                .right()
+                .optional(HIDE_FIRST),
+            Column::fixed(messages::VIEW_BLOCKED)
+                .right()
+                .optional(HIDE_LAST),
         ],
     );
     table.caption(&messages::view_records_caption(
@@ -959,7 +1012,7 @@ fn notable_paths(report: &ScanReport, full: bool) -> Option<Table> {
             Column::fixed(messages::VIEW_HTTP).right(),
             Column::fixed(messages::VIEW_KIND),
             Column::flexible(messages::VIEW_FOUND_VIA, 10),
-            Column::flexible(messages::VIEW_HOSTS_COLUMN, 16).shrink_first(),
+            hosts_column(report, 16),
         ],
     );
     for ((path, _), group) in ordered.iter().take(cap(MAX_NOTABLE_PATHS, full)) {
@@ -1000,7 +1053,7 @@ fn secrets(report: &ScanReport, full: bool) -> Option<Table> {
             Column::fixed(messages::VIEW_TYPE),
             Column::fixed(messages::VIEW_LOCATION),
             Column::flexible(messages::VIEW_VALUE, 8),
-            Column::flexible(messages::VIEW_HOSTS_COLUMN, 10).shrink_first(),
+            hosts_column(report, 10),
         ],
     );
     for ((kind, path, masked), hosts) in &groups {
@@ -1012,4 +1065,70 @@ fn secrets(report: &ScanReport, full: bool) -> Option<Table> {
         ]);
     }
     Some(table)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::fixtures;
+    use crate::report::model::PackageFix;
+    use crate::sanitize::SafeText;
+    use crate::terminal::display_width;
+
+    fn text(report: &ScanReport) -> String {
+        render(report, 200, false).join("\n")
+    }
+
+    #[test]
+    fn the_distribution_fix_column_appears_only_with_package_data() {
+        let mut report = fixtures::report();
+        let label = messages::VIEW_DISTRO_FIX.to_uppercase();
+        for (status, fixed_in, expected) in [
+            (
+                PackageFixStatus::Undetermined,
+                Some("1-2"),
+                messages::VIEW_FIX_POSSIBLE,
+            ),
+            (
+                PackageFixStatus::Unpatched,
+                Some("1-2"),
+                messages::VIEW_FIX_MISSING,
+            ),
+            (
+                PackageFixStatus::Unpatched,
+                None,
+                messages::VIEW_FIX_NONE_YET,
+            ),
+            (
+                PackageFixStatus::NotListed,
+                None,
+                messages::VIEW_FIX_NOT_LISTED,
+            ),
+        ] {
+            let finding = &mut report.hosts[0].technologies[0].findings[0];
+            let mut releases = finding.package_fix.take().unwrap().releases;
+            releases[0].fixed_in = fixed_in.map(SafeText::from_trusted);
+            finding.package_fix = Some(PackageFix { status, releases });
+            let shown = text(&report);
+            assert!(shown.to_uppercase().contains(&label), "{shown}");
+            assert!(shown.contains(expected), "{shown}");
+            assert!(shown.contains(messages::VIEW_METRIC_RULED_OUT));
+        }
+        for width in 40..=220 {
+            for line in render(&report, width, false) {
+                assert!(display_width(&line) <= width, "{width}: {line}");
+            }
+            assert!(
+                width < 70
+                    || render(&report, width, false)
+                        .join("\n")
+                        .contains("CVE-2024-4577")
+            );
+        }
+        let technology = &mut report.hosts[0].technologies[0];
+        technology.findings[0].package_fix = None;
+        technology.package = None;
+        let shown = text(&report);
+        assert!(!shown.to_uppercase().contains(&label));
+    }
 }

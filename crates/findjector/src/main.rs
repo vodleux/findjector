@@ -120,14 +120,7 @@ fn collect_targets(console: &Console, args: &ScanArgs) -> Result<Vec<String>, St
     if targets.is_empty() {
         return Err(messages::NO_TARGETS.to_owned());
     }
-    if targets.len() > 1
-        && (args.output.json.is_some()
-            || args.output.markdown.is_some()
-            || args.output.html.is_some()
-            || args.output.sarif.is_some()
-            || args.output.csv.is_some()
-            || args.resume.is_some())
-    {
+    if targets.len() > 1 && (args.output.has_single_file() || args.resume.is_some()) {
         return Err(messages::MULTI_TARGET_OUTPUTS.to_owned());
     }
     Ok(targets)
@@ -308,30 +301,60 @@ async fn run_recheck_command(
         .apply_resolver(args.resolver.as_deref())
         .map_err(|error| error.to_string())?;
     let rules = rules::load(&args.rules).map_err(|error| error.to_string())?;
-    let before = read_report(&args.report)?;
-    let plan = RecheckPlan {
-        offline: args.offline,
-        outputs: ReportOutputs::from_args(&args.output, &recheck::output_stem(&before))
-            .map_err(|error| error.to_string())?,
-    };
+    if args.reports.len() > 1 && args.output.has_single_file() {
+        console.error(messages::RECHECK_NEEDS_OUTPUT_DIR);
+        return Ok(ExitCode::from(EXIT_USAGE));
+    }
+    let mut failed = false;
+    let mut stems = BTreeSet::new();
+    let mut reports = Vec::new();
+    for path in &args.reports {
+        match read_report(path) {
+            Ok(before) => {
+                let stem = recheck::output_stem(&before);
+                if args.output.output_dir.is_some() && !stems.insert(stem.clone()) {
+                    console.error(&messages::recheck_same_target(before.target.as_str()));
+                    return Ok(ExitCode::from(EXIT_USAGE));
+                }
+                reports.push((path, stem, before));
+            }
+            Err(error) => {
+                console.error(&error);
+                failed = true;
+            }
+        }
+    }
     let cancel = watch_interrupts(console, messages::RECHECK_STOPPING);
-    let outcome = recheck::run_recheck(settings, &plan, &rules, &before, console, &cancel).await;
-    console.finish_stages();
-    if outcome.interrupted {
-        console.warn(messages::RECHECK_INTERRUPTED);
-        return Ok(exit_code(EXIT_INTERRUPTED));
+    let mut attention = false;
+    for (path, stem, before) in &reports {
+        let mut output = args.output.clone();
+        if args.in_place {
+            output.json = Some(std::fs::canonicalize(path).unwrap_or_else(|_| (*path).clone()));
+        }
+        let plan = RecheckPlan {
+            offline: args.offline,
+            outputs: ReportOutputs::from_args(&output, stem).map_err(|error| error.to_string())?,
+        };
+        let outcome = recheck::run_recheck(settings, &plan, &rules, before, console, &cancel).await;
+        console.finish_stages();
+        if outcome.interrupted {
+            console.warn(messages::RECHECK_INTERRUPTED);
+            return Ok(exit_code(EXIT_INTERRUPTED));
+        }
+        print_recheck(console, before, &outcome.report, &outcome.changes);
+        failed |= !outcome.written;
+        attention |= args.fail_on_new && outcome.changes.needs_attention();
+        attention |= args.fail_on.is_some_and(|level| {
+            report::worst_level(&outcome.report).is_some_and(|worst| worst >= level)
+        });
     }
-    print_recheck(console, &before, &outcome.report, &outcome.changes);
-    if !outcome.written {
-        return Ok(ExitCode::from(EXIT_ERROR));
-    }
-    let above = args.fail_on.is_some_and(|level| {
-        report::worst_level(&outcome.report).is_some_and(|worst| worst >= level)
-    });
-    if above || (args.fail_on_new && outcome.changes.needs_attention()) {
-        return Ok(ExitCode::from(EXIT_FINDINGS));
-    }
-    Ok(ExitCode::SUCCESS)
+    Ok(if failed {
+        ExitCode::from(EXIT_ERROR)
+    } else if attention {
+        ExitCode::from(EXIT_FINDINGS)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn read_report(path: &std::path::Path) -> Result<ScanReport, String> {

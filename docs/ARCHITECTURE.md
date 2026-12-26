@@ -45,6 +45,7 @@ Each host job owns its fingerprint collector, so hosts run in parallel without s
 | `exposure` | Content-verified exposure checks |
 | `takeover` | Dangling CNAME and unclaimed-resource detection |
 | `intel` | Cache, update, version comparison, CPE parsing, NVD matching, OSV advisories and CVSS 3.x scoring, WPVulnerability records, KEV, EPSS, Exploit-DB, end-of-life |
+| `intel::distro`, `intel::deb` | Debian and Ubuntu package records, banner recognition, package version ordering |
 | `recheck` | Matching an earlier report against current data without contacting the target |
 | `report` | Model (schema 3), JSON, Markdown, HTML, SARIF, CSV, diff, terminal tables |
 | `output`, `terminal` | Live status line and stage log on standard error, width-aware Unicode tables, colour handling |
@@ -82,6 +83,7 @@ Versions from all signals are reconciled. A shorter version that is a prefix of 
 | endoflife.date (tracked per file) | `eol/<slug>.json` | 30 days |
 | OSV (per `ecosystem:package`, tracked per file) | `osv/<ecosystem>__<package>.json` | 7 days |
 | WPVulnerability (per plugin or theme, tracked per file) | `wpvulnerability/<kind>__<slug>.json` | 7 days |
+| Debian and Ubuntu packages (from OSV, tracked per file) | `distribution/<family>__<package>.json` | 7 days |
 
 `findjector update` and online scans download data again when it is older than 20 hours. A scan limits this to the feeds and to the products it detected with a usable version. When NVD does not answer, the cached records are kept, the remaining cached products are not retried and the report carries a warning. The last column is the age at which a report warns that findings may be incomplete, which happens with `--offline` or when a source stays unreachable.
 
@@ -90,6 +92,14 @@ NVD is queried with `virtualMatchString=cpe:2.3:a:<vendor>:<product>`. Matching 
 OSV is queried with `POST /v1/query` for the whole package (all pages), on the intel client only; the client used for targets refuses to send anything but `GET`. An advisory matches when the package's affected entry for the same ecosystem lists the exact version or a `SEMVER`/`ECOSYSTEM` range contains it (`introduced`, `fixed` and `last_affected` events, several branches per range). A range with an event that cannot be parsed is ignored rather than guessed. Advisories already reported through NVD under the same CVE are not repeated, and CVSS 3.x vectors are scored with the specification's formula.
 
 WPVulnerability is queried with `GET /plugin/<slug>/` or `GET /theme/<slug>/`, only during online scans and only for extensions found with a version, so `findjector update` never contacts it. The slug of every such extension is sent to that service; use `--offline` or a mirror when the name of a private plugin must not leave your network. A response is stored only when it names the requested slug. The service answers unknown slugs with an empty record; Findjector treats those as not checked. A record matches when the version satisfies all of its bounds, and records without a usable bound are counted in the assessment instead of matched. Records without a CVE that share the same range are merged into one finding. Most records name only the fixed version. When the title of an advisory gives a first affected version and the detected one is older, the finding stays and carries a caveat.
+
+Debian and Ubuntu package records come from OSV, which mirrors the Debian security tracker and the Ubuntu CVE tracker. They are downloaded only during online scans, for packages a banner names (`Apache/2.4.52 (Ubuntu)`, `PHP/8.1.2-1ubuntu2.14`), and stored in a reduced form: the versions of each release and, per CVE, the version that fixes it. The records only judge CVEs that NVD or OSV matched; they never add findings.
+
+- **Release.** An exact package version is looked up in the records. Otherwise a version belongs to an Ubuntu release when it is the newest one that release ships, and to a Debian release when it is the version the release started with or one published for it (`~deb12u1`). A version can belong to several releases, and every one of them is judged. Versions no release ships, and third-party packages such as those from `deb.sury.org`, are not judged.
+- **Fix.** With an exact package version, the comparison with the fixed version decides, using the ordering of `dpkg`. Without one, a fix in a newer upstream version is missing, a fix in an older one is included, and a fix in the same upstream version is possibly installed.
+- **Not affected.** A record that lists other releases but not this one means that this release is not affected, as long as the release was still tracked when the CVE was published. Security advisories (USN, DSA, DLA) are used as a cross-check: when an advisory ships a fixed version for a release that no CVE record of that release explains, the CVEs it names stay undetermined instead of being ruled out. Records that cannot be read are never taken as "not affected". A CVE with no record at all is only marked as not listed. Debian releases in long-term support are judged by their advisories alone.
+
+A CVE is ruled out only when every possible release is fixed or not affected. Ruled-out CVEs stay in the report with the reason. A recheck without access to the records keeps the earlier verdicts.
 
 A plugin version comes from the `Stable tag` in its readme, or from the newest changelog entry when that is newer or the tag is missing. A theme version comes from the header of `style.css`.
 

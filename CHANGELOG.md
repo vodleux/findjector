@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.0 (2026-12-25)
+
+### Added
+- Debian and Ubuntu package records. When a banner names one of them, CVEs that its package does not have are ruled out and listed with the reason, and every other CVE says whether the fix is missing, possibly installed, not released yet, or not listed by the distribution. A banner with the full package version, such as `PHP/8.1.2-1ubuntu2.14`, gives an exact answer.
+- `package` for technologies, `package_fix` for findings and `ruled_out_cves` in the JSON report, and a "Distro fix" column in the vulnerability table.
+- `source_package` in fingerprint rules.
+- `findjector recheck` accepts several reports, and `--in-place` updates them so that each change is reported once.
+- `examples/github-actions/recheck.yml`, a workflow that rechecks your reports every day.
+
+### Changed
+- CVEs a distribution does not list for its package are sorted last, have the SARIF level `note` and count as `low` for `--fail-on`.
+- Narrow terminals hide less important columns, and say which, instead of cutting CVE numbers.
+
+### Fixed
+- The versions on nginx and Tomcat error pages were missed when the page also names the distribution, as on Debian and Ubuntu.
+- The HTML report cut CVE descriptions and certificate name lists after 400 characters.
+
 ## 0.3.0 (2026-12-25)
 
 ### Added

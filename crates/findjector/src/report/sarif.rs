@@ -82,7 +82,9 @@ pub fn build(report: &ScanReport) -> Value {
             for finding in &technology.findings {
                 let id = finding.cve.as_str();
                 let score = finding.cvss.as_ref().map_or(0.0, |cvss| cvss.score);
-                let level = if finding.known_exploited.is_some() || score >= 9.0 {
+                let level = if finding.is_unlisted() {
+                    "note"
+                } else if finding.known_exploited.is_some() || score >= 9.0 {
                     "error"
                 } else if score >= 4.0 {
                     "warning"
@@ -106,6 +108,7 @@ pub fn build(report: &ScanReport) -> Value {
                         "knownExploited": finding.known_exploited.is_some(),
                         "exploitReferences": finding.exploit_references.iter().map(|reference| reference.edb_id).collect::<Vec<_>>(),
                         "evidence": finding.match_evidence.as_str(),
+                        "packageFix": finding.package_fix.as_ref(),
                         "caveats": finding.caveats.iter().map(SafeText::as_str).collect::<Vec<_>>(),
                     },
                 }));
@@ -184,6 +187,7 @@ pub fn build(report: &ScanReport) -> Value {
 mod tests {
     use super::*;
     use crate::report::fixtures;
+    use crate::report::model::PackageFixStatus;
 
     #[test]
     fn sarif_contains_rules_and_results_for_every_finding_type() {
@@ -213,6 +217,32 @@ mod tests {
         for id in ids {
             assert!(rule_ids.contains(&id), "{id}");
         }
+    }
+
+    #[test]
+    fn findings_the_distribution_does_not_list_are_notes() {
+        let mut report = fixtures::report();
+        let level = |report: &ScanReport| {
+            build(report)["runs"][0]["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|result| result["ruleId"] == "CVE-2024-4577")
+                .map(|result| {
+                    (
+                        result["level"].clone(),
+                        result["properties"]["packageFix"]["status"].clone(),
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(level(&report), ("error".into(), "undetermined".into()));
+        report.hosts[0].technologies[0].findings[0]
+            .package_fix
+            .as_mut()
+            .unwrap()
+            .status = PackageFixStatus::NotListed;
+        assert_eq!(level(&report), ("note".into(), "not_listed".into()));
     }
 
     #[test]

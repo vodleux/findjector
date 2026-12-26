@@ -113,6 +113,20 @@ pub struct OutputArgs {
     pub output_dir: Option<PathBuf>,
 }
 
+impl OutputArgs {
+    pub fn has_single_file(&self) -> bool {
+        [
+            &self.json,
+            &self.markdown,
+            &self.html,
+            &self.sarif,
+            &self.csv,
+        ]
+        .into_iter()
+        .any(Option::is_some)
+    }
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct ScanArgs {
     #[arg(value_name = "TARGET", required_unless_present = "targets_file", help = messages::CLI_SCAN_TARGET, help_heading = messages::CLI_HEADING_ARGUMENTS, display_order = 1)]
@@ -199,11 +213,14 @@ pub struct ScanArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct RecheckArgs {
-    #[arg(value_name = "REPORT", help = messages::CLI_RECHECK_REPORT, help_heading = messages::CLI_HEADING_ARGUMENTS, display_order = 1)]
-    pub report: PathBuf,
+    #[arg(value_name = "REPORT", required = true, help = messages::CLI_RECHECK_REPORT, help_heading = messages::CLI_HEADING_ARGUMENTS, display_order = 1)]
+    pub reports: Vec<PathBuf>,
 
     #[command(flatten)]
     pub output: OutputArgs,
+
+    #[arg(long, conflicts_with = "json", help = messages::CLI_RECHECK_IN_PLACE, help_heading = messages::CLI_HEADING_OUTPUT)]
+    pub in_place: bool,
 
     #[arg(long, value_enum, value_name = "SEVERITY", help = messages::CLI_SCAN_FAIL_ON, help_heading = messages::CLI_HEADING_OUTPUT)]
     pub fail_on: Option<FailLevel>,

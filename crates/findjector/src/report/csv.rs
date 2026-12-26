@@ -100,6 +100,14 @@ pub fn render(report: &ScanReport) -> io::Result<Vec<u8>> {
                     .as_ref()
                     .map(|epss| format!("{:.4}", epss.score))
                     .unwrap_or_default();
+                let detail = finding
+                    .caveats
+                    .first()
+                    .filter(|_| finding.package_fix.is_some())
+                    .map_or_else(
+                        || finding.statement.clone(),
+                        |caveat| format!("{}; {}", finding.statement, caveat.as_str()),
+                    );
                 row(
                     &mut writer,
                     [
@@ -112,7 +120,7 @@ pub fn render(report: &ScanReport) -> io::Result<Vec<u8>> {
                         &cvss,
                         kev,
                         &epss,
-                        &finding.statement,
+                        &detail,
                     ],
                 )?;
             }
@@ -230,5 +238,22 @@ mod tests {
         for expected in ["technology", "cve", "exposure", "content", "takeover"] {
             assert!(types.iter().any(|kind| kind == expected), "{expected}");
         }
+    }
+
+    #[test]
+    fn the_package_state_is_part_of_the_detail() {
+        let mut report = fixtures::report();
+        let detail = |report: &ScanReport| {
+            let bytes = render(report).unwrap();
+            csv::Reader::from_reader(bytes.as_slice())
+                .records()
+                .map(Result::unwrap)
+                .find(|record| &record[0] == "cve")
+                .map(|record| record[9].to_owned())
+                .unwrap()
+        };
+        assert_eq!(detail(&report), "potentially affected; caveat");
+        report.hosts[0].technologies[0].findings[0].package_fix = None;
+        assert_eq!(detail(&report), "potentially affected");
     }
 }

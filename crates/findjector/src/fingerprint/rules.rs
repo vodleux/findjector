@@ -43,6 +43,8 @@ const MAX_VERSION_GROUP: usize = 9;
 const MIN_EXACT_COMPONENTS: usize = 1;
 const MAX_EXACT_COMPONENTS: usize = 4;
 const DEFAULT_EXACT_COMPONENTS: usize = 3;
+const MAJOR_MARK: &str = "{major}";
+const MINOR_MARK: &str = "{minor}";
 const DISTRO_PATTERN: &str = r"(?i)\b(?:ubuntu|debian|deb\d+u\d+|centos|red ?hat|rhel|el(?:[6-9]|1\d)|fedora|open ?suse|suse|sles|amzn|amazon|alpine|raspbian|rocky|almalinux|oracle ?linux)\b|[.~+-](?:el(?:[6-9]|1\d)(?:_\d+)?|fc\d+|amzn\d*|deb\d+u?\d*|\d*ubuntu\d*|fips)\b";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +125,7 @@ struct ProductDef {
     #[serde(default)]
     osv: Vec<String>,
     eol: Option<String>,
+    source_package: Option<String>,
     #[serde(default)]
     scheme: SchemeDef,
     exact_components: Option<usize>,
@@ -158,12 +161,31 @@ pub struct Product {
     pub cpes: Vec<(String, String)>,
     pub osv: Vec<(String, String)>,
     pub eol: Option<String>,
+    pub source_package: Option<String>,
     pub scheme: VersionScheme,
     pub exact_components: usize,
     pub version_note: Option<String>,
 }
 
 impl Product {
+    pub fn source_package(&self, version: &str) -> Option<String> {
+        let template = self.source_package.as_deref()?;
+        let mut parts = version.split('.');
+        let mut number = || {
+            parts
+                .next()
+                .filter(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        };
+        let (major, minor) = (number(), number());
+        let mut name = template.to_owned();
+        for (mark, value) in [(MAJOR_MARK, major), (MINOR_MARK, minor)] {
+            if name.contains(mark) {
+                name = name.replace(mark, value?);
+            }
+        }
+        Some(name)
+    }
+
     pub fn is_exact_version(&self, version: &str) -> bool {
         crate::intel::version::Version::parse(version, self.scheme)
             .is_some_and(|parsed| parsed.component_count() >= self.exact_components)
@@ -301,6 +323,15 @@ fn parse_osv_pair(text: &str) -> Option<(String, String)> {
         .then(|| (ecosystem.to_owned(), name.to_owned()))
 }
 
+fn valid_source_package(template: &str) -> bool {
+    let plain = template.replace(MAJOR_MARK, "0").replace(MINOR_MARK, "0");
+    template.len() <= MAX_ID_CHARS
+        && plain.starts_with(|ch: char| ch.is_ascii_lowercase())
+        && plain.chars().all(|ch| {
+            ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '+' | '-')
+        })
+}
+
 fn valid_label(text: &str) -> bool {
     let count = text.chars().count();
     count > 0 && count <= MAX_NAME_CHARS && text.chars().all(|ch| !ch.is_control())
@@ -420,6 +451,11 @@ impl Builder {
         {
             return Err(invalid(file, messages::rule_bad_id(slug)));
         }
+        if let Some(template) = &product.source_package
+            && !valid_source_package(template)
+        {
+            return Err(invalid(file, messages::rule_bad_source_package(template)));
+        }
         if let Some(note) = &product.version_note
             && (note.chars().count() > MAX_NOTE_CHARS || note.chars().any(char::is_control))
         {
@@ -442,6 +478,7 @@ impl Builder {
             cpes,
             osv,
             eol: product.eol,
+            source_package: product.source_package,
             scheme,
             exact_components,
             version_note: product.version_note,
@@ -733,5 +770,40 @@ version = 1
         ] {
             assert!(!rules.distro.is_match(banner), "{banner}");
         }
+    }
+
+    #[test]
+    fn source_packages_are_filled_in_from_the_version() {
+        let rules = builtin().unwrap();
+        let package = |id: &str, version: &str| {
+            rules
+                .product(rules.find(id).unwrap())
+                .unwrap()
+                .source_package(version)
+        };
+        assert_eq!(package("php", "8.1.2").as_deref(), Some("php8.1"));
+        assert_eq!(package("tomcat", "9.0.58").as_deref(), Some("tomcat9"));
+        assert_eq!(
+            package("apache_httpd", "2.4.52").as_deref(),
+            Some("apache2")
+        );
+        assert_eq!(package("openssl", "1.1.1f").as_deref(), Some("openssl"));
+        assert_eq!(package("php", "8"), None);
+        assert_eq!(package("php", "x.1"), None);
+        assert_eq!(package("iis", "10.0"), None);
+        for (template, valid) in [
+            ("php{major}.{minor}", true),
+            ("libapache2-mod-perl2", true),
+            ("{major}", false),
+            ("Apache2", false),
+            ("a/b", false),
+            ("", false),
+            ("a{patch}", false),
+        ] {
+            assert_eq!(valid_source_package(template), valid, "{template}");
+        }
+        let text = "[[product]]\nid = \"demo\"\nname = \"Demo\"\ncategory = \"cms\"\nsource_package = \"../x\"\n";
+        let mut builder = Builder::new();
+        assert!(builder.add_text("demo.toml", text).is_err());
     }
 }

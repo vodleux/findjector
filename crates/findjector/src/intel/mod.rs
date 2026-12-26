@@ -1,5 +1,7 @@
 pub mod cache;
 pub mod cpe;
+pub mod deb;
+pub mod distro;
 pub mod eol;
 pub mod epss;
 pub mod exploitdb;
