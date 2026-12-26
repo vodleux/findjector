@@ -14,6 +14,7 @@ use crate::sanitize::SafeText;
 const MAX_SLUG_CHARS: usize = 80;
 const MAX_BASE_BYTES: usize = 256;
 const CONTENT_SEGMENT: &str = "/wp-content/";
+const PLUGIN_LIST: &str = "/wp-admin/plugins.php";
 const README_SCAN_BYTES: usize = 128 * 1024;
 const MAX_PLAUSIBLE_MAJOR: u64 = 1_000;
 
@@ -80,6 +81,13 @@ pub struct Place {
 pub struct SlugTracker {
     limit: usize,
     found: BTreeMap<(ExtensionKind, String), Place>,
+    listed: BTreeMap<String, Listed>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    version: String,
+    page: SafeText,
 }
 
 fn valid_slug(slug: &str) -> bool {
@@ -96,6 +104,7 @@ impl SlugTracker {
         Self {
             limit,
             found: BTreeMap::new(),
+            listed: BTreeMap::new(),
         }
     }
 
@@ -143,6 +152,45 @@ impl SlugTracker {
         }
     }
 
+    pub fn observe_plugin_list(&mut self, page: &Url, text: &str) {
+        let (Some(base), Some(pattern)) = (
+            page.path().strip_suffix(PLUGIN_LIST),
+            listed_plugin_pattern(),
+        ) else {
+            return;
+        };
+        for row in text.split("<tr ").skip(1) {
+            let row: &str = row.split("</tr>").next().unwrap_or_default();
+            let Some(captures) = pattern.captures(row) else {
+                continue;
+            };
+            let (Some(slug), Some(version)) = (captures.get(1), captures.get(2)) else {
+                continue;
+            };
+            let path = format!("{base}{CONTENT_SEGMENT}plugins/{}/list", slug.as_str());
+            self.observe_path(&path, true);
+            let slug = slug.as_str().to_ascii_lowercase();
+            if self
+                .found
+                .contains_key(&(ExtensionKind::Plugin, slug.clone()))
+            {
+                self.listed.insert(
+                    slug,
+                    Listed {
+                        version: version.as_str().to_owned(),
+                        page: SafeText::from_url(page),
+                    },
+                );
+            }
+        }
+    }
+
+    fn listed_version(&self, kind: ExtensionKind, slug: &str) -> Option<&Listed> {
+        self.listed
+            .get(slug)
+            .filter(|_| kind == ExtensionKind::Plugin)
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = (ExtensionKind, &str, &Place)> {
         self.found
             .iter()
@@ -166,6 +214,18 @@ fn plugin_version_pattern() -> Option<&'static Regex> {
     static PATTERN: OnceLock<Option<Regex>> = OnceLock::new();
     PATTERN
         .get_or_init(|| Regex::new(r"(?mi)^\s*Stable tag:\s*v?(\d+(?:\.\d+){0,5})\s*$").ok())
+        .as_ref()
+}
+
+fn listed_plugin_pattern() -> Option<&'static Regex> {
+    static PATTERN: OnceLock<Option<Regex>> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| {
+            Regex::new(
+                r#"(?s)data-plugin=["']([A-Za-z0-9_-]{1,80})/[^"']{1,200}["'].*?plugin-version-author-uri["'][^>]*>[^<\d]{0,60}(\d+(?:\.\d+){0,5})"#,
+            )
+            .ok()
+        })
         .as_ref()
 }
 
@@ -313,6 +373,20 @@ pub async fn enumerate(
                 url: SafeText::from_url(url),
                 evidence: SafeText::from_trusted(messages::WORDPRESS_PATH_EVIDENCE),
             });
+        }
+        if let Some(listed) = slugs.listed_version(kind, slug) {
+            signals.push(SignalRecord {
+                kind: "body".to_owned(),
+                url: listed.page.clone(),
+                evidence: SafeText::from_untrusted(&messages::wordpress_listed_evidence(
+                    &listed.version,
+                )),
+            });
+            let mut known = technology(kind, slug, Some(&listed.version), PLUGIN_LIST, signals);
+            known.confidence = Confidence::High;
+            known.confidence_reason = SafeText::from_trusted(messages::WORDPRESS_LISTED_REASON);
+            output.push(known);
+            continue;
         }
         let mut metadata = Metadata::default();
         let mut source_file = "";
@@ -532,5 +606,59 @@ mod tests {
     fn soft_404_pages_are_not_metadata() {
         assert!(parse_metadata(ExtensionKind::Plugin, "<html>Not found</html>").is_none());
         assert!(parse_metadata(ExtensionKind::Theme, "Version: 1.0").is_none());
+    }
+
+    #[test]
+    fn the_plugin_list_of_the_dashboard_gives_exact_versions() {
+        let page = Url::parse("https://example.com/blog/wp-admin/plugins.php").unwrap();
+        let row = |plugin: &str, version: &str| {
+            format!(
+                "<tr class=\"active\" data-slug=\"x\" data-plugin=\"{plugin}\"><td><p>Since 1.0</p>\
+                 <div class='active second plugin-version-author-uri'>{version} | By Someone</div></td></tr>"
+            )
+        };
+        let html = [
+            row("akismet/akismet.php", "Version 5.7.2"),
+            row("My-Shop/index.php", "S\u{fc}r\u{fc}m 12.0"),
+            row("hello.php", "Version 1.7.2"),
+            row("../../etc/passwd", "Version 6.6.6"),
+            row("no-version/a.php", "By Someone"),
+            "<tr data-plugin=\"{{ data.plugin }}\"></tr>".to_owned(),
+        ]
+        .concat();
+        let mut tracker = SlugTracker::new(10);
+        tracker.observe_plugin_list(&page, &html);
+        assert_eq!(
+            found(&tracker),
+            [
+                (
+                    ExtensionKind::Plugin,
+                    "akismet",
+                    "/blog/wp-content/plugins/akismet/"
+                ),
+                (
+                    ExtensionKind::Plugin,
+                    "my-shop",
+                    "/blog/wp-content/plugins/My-Shop/"
+                )
+            ]
+        );
+        let version = |slug: &str| {
+            tracker
+                .listed_version(ExtensionKind::Plugin, slug)
+                .map(|listed| listed.version.as_str())
+        };
+        assert_eq!(version("akismet"), Some("5.7.2"));
+        assert_eq!(version("my-shop"), Some("12.0"));
+        assert!(
+            tracker
+                .listed_version(ExtensionKind::Theme, "akismet")
+                .is_none()
+        );
+
+        let mut elsewhere = SlugTracker::new(10);
+        let other = Url::parse("https://example.com/forum/plugins.php").unwrap();
+        elsewhere.observe_plugin_list(&other, &html);
+        assert!(elsewhere.is_empty());
     }
 }

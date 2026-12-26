@@ -70,11 +70,23 @@ Sites found on other ports are compared with the sites already known at the same
 | `takeover` | Dangling CNAME and unclaimed-resource detection |
 | `intel` | Cache, update, version comparison, CPE parsing, NVD matching, OSV advisories and CVSS 3.x scoring, WPVulnerability records, KEV, EPSS, Exploit-DB, end-of-life |
 | `intel::distro`, `intel::deb` | Debian and Ubuntu package records, banner recognition, package version ordering |
+| `session` | Logged-in session: input, where it may be sent, hiding its values, the crawl behind the login |
 | `recheck` | Matching an earlier report against current data without contacting the target |
 | `report` | Model (schema 3), JSON, Markdown, HTML, SARIF, CSV, diff, terminal tables |
 | `output`, `terminal` | Live status line and stage log on standard error, width-aware Unicode tables, colour handling |
 | `state` | Checkpoints for `--resume` |
 | `messages` | Every user-facing string; `messages::report` holds report labels |
+
+## Behind the login
+
+`session::pass` runs inside a host job, after the content engine has finished without the session, and only on origins the session belongs to.
+
+1. **Proof.** The start page and up to 19 known pages (refused ones first) are requested with and without the session. The first page that differs, and stays the same when it is requested again without it, proves that the session works. Without such a page the pass ends and the report says so.
+2. **Crawl.** The content engine runs a second time with a client that carries the session, with the known pages as seeds and without a wordlist. Files such as scripts and images that are already known are not requested again. Pages behind one script are told apart by route parameters such as `page`, `tab` or `action`.
+3. **Comparison.** Every page that differs from the first run is kept with the status it had without the session. Pages the first run did not know are requested once without it, at most 500 per host. A page counts as open without the login only when it was found through a page that needs the login and was not known before.
+4. **End check.** The proof page is requested once more, to notice a session that ended during the scan.
+
+`session::guard` decides which addresses are left out. The HTTP client asks it as well before every request that would carry the session, and before every redirect, so a mistake elsewhere cannot send one. `session::secrets` finds the values of the session in every usual spelling (percent, JSON and HTML encoding, also mixed) and replaces them in the headers and the body before any other code sees the response.
 
 ## Content engine
 

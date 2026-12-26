@@ -372,6 +372,7 @@ pub mod fixtures {
                 sources: vec![ContentSource::Wordlist],
                 reason: SafeText::from_trusted("structure differs"),
                 truncated: false,
+                access: None,
             }],
             technologies: vec![technology],
             exposures: vec![ExposureFinding {

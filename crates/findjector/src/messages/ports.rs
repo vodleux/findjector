@@ -44,7 +44,7 @@ pub fn live_ports(checked: &str, total: &str) -> String {
     format!("{checked}/{total} ports")
 }
 
-fn counted_addresses(count: usize) -> String {
+pub fn counted_addresses(count: usize) -> String {
     if count == 1 {
         "1 address".to_owned()
     } else {

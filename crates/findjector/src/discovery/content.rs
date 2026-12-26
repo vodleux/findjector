@@ -23,6 +23,8 @@ use crate::report::model::{
 use crate::sanitize::SafeText;
 
 const STAGE: &str = "content";
+const MAX_SIGNED_IN_ROUTES: usize = 100;
+const MAX_SIGNED_IN_DEPTH: usize = 1;
 const PROBE_TOKEN_LEN: usize = 12;
 const PROBE_EXTENSIONS: [&str; 2] = ["php", "html"];
 const MAX_LEARNED_EXTENSIONS: usize = 2;
@@ -68,12 +70,23 @@ pub struct ExploreRequest {
     pub words: Arc<Vec<String>>,
     pub wordlist_enabled: bool,
     pub entry: Option<Url>,
-    pub seeds: Vec<Url>,
+    pub seeds: Vec<(Url, ContentSource)>,
+    pub settled: HashSet<String>,
     pub cancel: Cancel,
+}
+
+pub struct Seen {
+    pub key: String,
+    pub url: Url,
+    pub shape: Shape,
+    pub found_on: Option<String>,
 }
 
 pub struct ExploreOutcome {
     pub records: Vec<ContentRecord>,
+    pub seen: Vec<Seen>,
+    pub offered: HashSet<String>,
+    pub actions_skipped: usize,
     pub stats: HostStats,
     pub notes: Vec<Note>,
     pub javascript: JavaScriptSummary,
@@ -84,6 +97,9 @@ impl ExploreOutcome {
     pub fn empty() -> Self {
         Self {
             records: Vec::new(),
+            seen: Vec::new(),
+            offered: HashSet::new(),
+            actions_skipped: 0,
             stats: HostStats::default(),
             notes: Vec::new(),
             javascript: JavaScriptSummary::default(),
@@ -122,6 +138,7 @@ struct PendingFetch {
 
 struct Kept {
     record: ContentRecord,
+    url: Url,
     directory: String,
     shape: Shape,
     guessed: bool,
@@ -173,6 +190,7 @@ struct Engine {
     learned_extensions: Vec<String>,
     kept: BTreeMap<String, Kept>,
     query_shapes: HashMap<String, usize>,
+    routes: HashMap<String, usize>,
     numeric_siblings: HashMap<String, usize>,
     revisions: HashMap<String, String>,
     identical_guesses: HashMap<(u16, u64, usize), usize>,
@@ -199,7 +217,11 @@ struct Engine {
     referenced: BTreeSet<String>,
     host_pattern: Option<Regex>,
     entry: Option<Url>,
-    seeds: Vec<Url>,
+    seeds: Vec<(Url, ContentSource)>,
+    settled: HashSet<String>,
+    actions: HashSet<String>,
+    reading: Option<String>,
+    found_on: HashMap<String, String>,
 }
 
 fn looks_like_robots(response: &HttpResponse) -> bool {
@@ -262,6 +284,7 @@ impl Engine {
             learned_extensions: Vec::new(),
             kept: BTreeMap::new(),
             query_shapes: HashMap::new(),
+            routes: HashMap::new(),
             numeric_siblings: HashMap::new(),
             revisions: HashMap::new(),
             identical_guesses: HashMap::new(),
@@ -289,6 +312,18 @@ impl Engine {
             host_pattern,
             entry: request.entry,
             seeds: request.seeds,
+            settled: request.settled,
+            actions: HashSet::new(),
+            reading: None,
+            found_on: HashMap::new(),
+        }
+    }
+
+    fn key_of(&self, url: &Url) -> String {
+        if self.client.is_signed_in() {
+            urls::route_key(url)
+        } else {
+            urls::fetch_key(url)
         }
     }
 
@@ -361,8 +396,7 @@ impl Engine {
     }
 
     fn offer_speculative(&mut self, url: &Url, source: ContentSource) {
-        self.speculative
-            .insert(urls::fetch_key(&urls::canonical(url)));
+        self.speculative.insert(self.key_of(&urls::canonical(url)));
         if source == ContentSource::Sitemap {
             self.offer_sitemap(url);
         } else {
@@ -372,6 +406,9 @@ impl Engine {
 
     fn register_directory(&mut self, path: &str) {
         if self.directories.contains_key(path) {
+            return;
+        }
+        if self.client.is_signed_in() && urls::directory_depth(path) > MAX_SIGNED_IN_DEPTH {
             return;
         }
         if self.directories.len() >= self.settings.max_directories {
@@ -464,7 +501,20 @@ impl Engine {
             *count = count.saturating_add(1);
         }
         if key.contains('?') {
-            let count = self.query_shapes.entry(path.to_owned()).or_insert(0);
+            let route = if self.client.is_signed_in() {
+                urls::route_of(url)
+            } else {
+                path.to_owned()
+            };
+            let known = self.query_shapes.contains_key(&route);
+            let routes = self.routes.entry(path.to_owned()).or_insert(0);
+            if !known && *routes >= MAX_SIGNED_IN_ROUTES {
+                return true;
+            }
+            if !known {
+                *routes = routes.saturating_add(1);
+            }
+            let count = self.query_shapes.entry(route).or_insert(0);
             if *count >= self.settings.max_query_shapes_per_path {
                 return true;
             }
@@ -499,7 +549,16 @@ impl Engine {
             return;
         }
         let url = urls::canonical(url);
-        let key = urls::fetch_key(&url);
+        let key = self.key_of(&url);
+        if self.settled.contains(&key) {
+            return;
+        }
+        if self.client.would_act(&url) {
+            if self.actions.len() < self.settings.max_urls {
+                self.actions.insert(key);
+            }
+            return;
+        }
         if let Some(sources) = self.seen.get_mut(&key) {
             sources.insert(source);
             if let Some(kept) = self.kept.get_mut(&key) {
@@ -532,6 +591,9 @@ impl Engine {
         }
         let directory = self.judging_directory(url.path());
         self.seen.insert(key.clone(), BTreeSet::from([source]));
+        if let Some(page) = &self.reading {
+            self.found_on.insert(key.clone(), page.clone());
+        }
         self.pending.insert(
             key.clone(),
             PendingFetch {
@@ -863,7 +925,9 @@ impl Engine {
         match verdict {
             Verdict::Found(evidence) => {
                 self.keep(key, &pending, &response, facts.as_ref(), shape, evidence);
-                observer.confirmed(&response);
+                if discovered || !response.is_redirect() {
+                    observer.confirmed(&response);
+                }
             }
             _ if seeded && (200..400).contains(&response.status) => {
                 observer.confirmed(&response);
@@ -954,12 +1018,14 @@ impl Engine {
             sources: sources.iter().copied().collect(),
             reason: SafeText::from_trusted(&keep_reason(response.status, evidence)),
             truncated: response.truncated,
+            access: None,
         };
         self.track_drift(&pending.directory, &shape, guessed);
         self.kept.insert(
             key.to_owned(),
             Kept {
                 record,
+                url: pending.url.clone(),
                 directory: pending.directory.clone(),
                 shape,
                 guessed,
@@ -992,7 +1058,7 @@ impl Engine {
         {
             return;
         }
-        let key = urls::fetch_key(&urls::canonical(url));
+        let key = self.key_of(&urls::canonical(url));
         if self.sitemap_keys.insert(key) {
             self.sitemap_fetches = self.sitemap_fetches.saturating_add(1);
             self.offer(url, ContentSource::Sitemap);
@@ -1060,7 +1126,7 @@ impl Engine {
         if let Some(map_url) = facts.source_map
             && urls::same_origin(&map_url, &self.origin)
         {
-            let map_key = urls::fetch_key(&urls::canonical(&map_url));
+            let map_key = self.key_of(&urls::canonical(&map_url));
             if self.source_map_keys.len() < self.settings.max_sitemap_fetches.saturating_mul(4)
                 && self.source_map_keys.insert(map_key)
             {
@@ -1134,6 +1200,7 @@ impl Engine {
                 continue;
             }
             match link.kind {
+                LinkKind::Form if self.client.is_signed_in() => {}
                 LinkKind::Anchor | LinkKind::Frame | LinkKind::Form | LinkKind::Other => {
                     if urls::is_media(target.path()) {
                         self.offer_media(&target);
@@ -1240,8 +1307,22 @@ impl Engine {
             .unwrap_or_default()
             .to_ascii_lowercase();
         self.referenced.remove(&origin_host);
+        let mut records = Vec::with_capacity(self.kept.len());
+        let mut seen = Vec::with_capacity(self.kept.len());
+        for (key, kept) in self.kept {
+            records.push(kept.record);
+            seen.push(Seen {
+                found_on: self.found_on.remove(&key),
+                key,
+                url: kept.url,
+                shape: kept.shape,
+            });
+        }
         ExploreOutcome {
-            records: self.kept.into_values().map(|kept| kept.record).collect(),
+            records,
+            seen,
+            offered: self.seen.into_keys().collect(),
+            actions_skipped: self.actions.len(),
             stats: self.stats,
             notes: self.notes,
             javascript: self.javascript,
@@ -1269,6 +1350,12 @@ fn keep_reason(status: u16, evidence: Evidence) -> String {
         }
         Evidence::Seed => messages::content_reason(status, ContentKeepEvidence::Seed, 0, 0),
     }
+}
+
+pub fn reflected_shape(response: &HttpResponse, url: &Url, max_links: usize) -> Shape {
+    let path = url.path();
+    let facts = analyze_if_html(response, max_links);
+    shape_of(response, facts.as_ref(), &[urls::last_segment(path), path])
 }
 
 fn analyze_if_html(response: &HttpResponse, max_links: usize) -> Option<HtmlFacts> {
@@ -1303,9 +1390,9 @@ pub async fn explore(
         engine.observe_structure(&entry);
         engine.offer(&entry, ContentSource::Seed);
     }
-    for seed in std::mem::take(&mut engine.seeds) {
+    for (seed, source) in std::mem::take(&mut engine.seeds) {
         if seed.host_str() == root.host_str() {
-            engine.offer(&rebase(&seed), ContentSource::Archive);
+            engine.offer(&rebase(&seed), source);
         }
     }
 
@@ -1338,7 +1425,11 @@ pub async fn explore(
             )) => {
                 engine.handle_calibration(&directory, &token, reference, result, observer);
             }
-            Ok((Job::Fetch { key }, result)) => engine.handle_fetch(&key, result, observer),
+            Ok((Job::Fetch { key }, result)) => {
+                engine.reading = engine.client.is_signed_in().then(|| key.clone());
+                engine.handle_fetch(&key, result, observer);
+                engine.reading = None;
+            }
             Err(_) => {
                 engine.stats.failed_requests = engine.stats.failed_requests.saturating_add(1);
             }

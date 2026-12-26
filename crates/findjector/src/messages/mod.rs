@@ -1,9 +1,11 @@
 mod ports;
 mod report;
+mod session;
 mod terminal;
 
 pub use ports::*;
 pub use report::*;
+pub use session::*;
 pub use terminal::*;
 
 use std::fmt::Display;
@@ -209,6 +211,8 @@ pub fn dns_query_failed(detail: &str) -> String {
 }
 
 pub const NET_PLAIN_HTTP_REFUSED: &str = "plain http request refused";
+pub const NET_ACTION_REFUSED: &str =
+    "not opened with the login, because it could sign out, start a new session or change data";
 pub const NET_TIMEOUT: &str = "timeout";
 pub const NET_POST_REFUSED: &str = "this client only sends GET requests";
 pub const NET_CANCELLED: &str = "cancelled";
@@ -658,6 +662,11 @@ pub fn intel_source_unreadable(source: &str, detail: &str) -> String {
 
 pub const WORDPRESS_PLUGIN_LABEL: &str = "WordPress plugin";
 pub const WORDPRESS_THEME_LABEL: &str = "WordPress theme";
+pub fn wordpress_listed_evidence(version: &str) -> String {
+    format!("plugin list of the dashboard: {version}")
+}
+
+pub const WORDPRESS_LISTED_REASON: &str = "version shown in the WordPress dashboard";
 pub const WORDPRESS_PATH_EVIDENCE: &str = "referenced under /wp-content/";
 pub const SOURCE_UNEXPECTED_RESPONSE: &str = "the source returned an unexpected response";
 pub const WORDPRESS_NOT_CACHED_NOTE: &str =

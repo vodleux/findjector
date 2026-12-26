@@ -207,6 +207,15 @@ pub struct ScanArgs {
     #[arg(long, value_name = "N", help = messages::CLI_SCAN_MAX_HOSTS, help_heading = messages::CLI_HEADING_LIMITS)]
     pub max_hosts: Option<usize>,
 
+    #[arg(long, value_name = "COOKIES", conflicts_with = "targets_file", help = messages::CLI_SCAN_COOKIE, help_heading = messages::CLI_HEADING_SESSION)]
+    pub cookie: Vec<String>,
+
+    #[arg(short = 'H', long, value_name = "HEADER", conflicts_with = "targets_file", help = messages::CLI_SCAN_HEADER, help_heading = messages::CLI_HEADING_SESSION)]
+    pub header: Vec<String>,
+
+    #[arg(long, value_name = "HOST[:PORT]", help = messages::CLI_SCAN_SESSION_HOST, help_heading = messages::CLI_HEADING_SESSION)]
+    pub session_host: Vec<String>,
+
     #[arg(long, value_name = "IP[:PORT]", help = messages::CLI_RESOLVER, help_heading = messages::CLI_HEADING_NETWORK)]
     pub resolver: Option<String>,
 
@@ -262,6 +271,9 @@ impl ScanArgs {
             no_subdomains: false,
             no_passive: false,
             ports: None,
+            cookie: Vec::new(),
+            header: Vec::new(),
+            session_host: Vec::new(),
             port_rate: None,
             no_ports: false,
             no_content: false,

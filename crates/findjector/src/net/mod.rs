@@ -21,6 +21,8 @@ use crate::config::{NetLimits, ThrottleSettings};
 use crate::messages;
 use crate::sanitize;
 use crate::scope::{AddressDenied, AddressPolicy, Scope};
+use crate::session::LoginSession;
+use crate::session::guard;
 
 use self::decode::{decode_body, parse_content_coding};
 use self::dns::{ConnectionCache, DnsError, DnsResolver};
@@ -37,6 +39,7 @@ const MAX_WRAPPED_ERRORS: usize = 5;
 pub enum NetError {
     OutOfScope(String),
     PlainHttpRefused,
+    ActionRefused,
     AddressDenied(AddressDenied),
     Dns(String),
     Connect(String),
@@ -54,6 +57,7 @@ impl fmt::Display for NetError {
         let text = match self {
             Self::OutOfScope(url) => messages::net_out_of_scope(url),
             Self::PlainHttpRefused => messages::NET_PLAIN_HTTP_REFUSED.to_owned(),
+            Self::ActionRefused => messages::NET_ACTION_REFUSED.to_owned(),
             Self::AddressDenied(denied) => denied.to_string(),
             Self::Dns(detail) => messages::net_dns_failed(detail),
             Self::Connect(detail) => messages::net_connect_failed(detail),
@@ -115,6 +119,14 @@ impl Headers {
             .iter()
             .filter(move |(entry_name, _)| entry_name.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+
+    pub fn rewrite(&mut self, change: impl Fn(&str) -> Option<String>) {
+        for (_, value) in &mut self.entries {
+            if let Some(changed) = change(value) {
+                *value = changed;
+            }
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -265,6 +277,7 @@ pub struct HttpClient {
     allow_post: bool,
     cancel: Cancel,
     sent: Arc<AtomicU64>,
+    session: Option<Arc<LoginSession>>,
 }
 
 impl HttpClient {
@@ -303,6 +316,7 @@ impl HttpClient {
             allow_post: profile.allow_post,
             cancel: Cancel::new(),
             sent: Arc::new(AtomicU64::new(0)),
+            session: None,
         })
     }
 
@@ -330,6 +344,28 @@ impl HttpClient {
         client.limits.total_timeout = total;
         client.limits.max_attempts = 1;
         client
+    }
+
+    #[must_use]
+    pub fn signed_in(&self, session: Arc<LoginSession>) -> Self {
+        Self {
+            session: Some(session),
+            ..self.clone()
+        }
+    }
+
+    fn session_for(&self, url: &Url) -> Option<&LoginSession> {
+        self.session
+            .as_deref()
+            .filter(|session| session.covers(url))
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub fn would_act(&self, url: &Url) -> bool {
+        self.session_for(url).is_some() && guard::may_change_something(url)
     }
 
     pub async fn pause(&self, duration: Duration) -> Result<(), NetError> {
@@ -367,6 +403,9 @@ impl HttpClient {
         }
         if self.require_https && url.scheme() != "https" {
             return Err(NetError::PlainHttpRefused);
+        }
+        if self.would_act(url) {
+            return Err(NetError::ActionRefused);
         }
         let literal = match url.host() {
             Some(Host::Ipv4(address)) => Some(IpAddr::V4(address)),
@@ -511,6 +550,10 @@ impl HttpClient {
         for (name, value) in extra_headers {
             request = request.header(*name, *value);
         }
+        let session = self.session_for(url);
+        if let Some(session) = session {
+            request = request.headers(session.request_headers());
+        }
         let mut response = request.send().await.map_err(|error| classify(&error))?;
         let status = response.status().as_u16();
         let remote_address = response.remote_addr().map(|address| address.ip());
@@ -519,7 +562,7 @@ impl HttpClient {
             .get::<reqwest::tls::TlsInfo>()
             .and_then(reqwest::tls::TlsInfo::peer_certificate)
             .map(|der| Arc::new(der.to_vec()));
-        let headers = collect_headers(response.headers(), &self.limits)?;
+        let mut headers = collect_headers(response.headers(), &self.limits)?;
 
         let mut raw: Vec<u8> = Vec::new();
         let mut truncated = false;
@@ -545,8 +588,12 @@ impl HttpClient {
         drop(response);
 
         let coding = parse_content_coding(headers.get("content-encoding"));
-        let decoded = decode_body(&raw, coding, self.limits.max_decoded_bytes);
+        let mut decoded = decode_body(&raw, coding, self.limits.max_decoded_bytes);
         let undecoded = decoded.is_unreadable(coding, truncated || status == 206);
+        if let Some(session) = session {
+            session.follow_renewals(&headers);
+            session.redact(&mut headers, &mut decoded.body);
+        }
         Ok(HttpResponse {
             url: url.clone(),
             status,

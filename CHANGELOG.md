@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0 (2026-12-26)
+
+### Added
+- Scanning behind a login. `--cookie` and `--header` take the cookies or a header of a logged-in session, directly or from a file with `@FILE`. After the normal scan, Findjector crawls the target's own site again with the session, without a wordlist, and marks each page as `login only`, `differs` or `open`. `--session-host` adds a host that gets the session too.
+- The session is sent only to the target's own site, its values are replaced in every response before anything is analysed or written, and links that could sign out, start a new session, delete or change something are left out and counted.
+- A posture finding for pages that are linked only behind the login but open without it.
+- Exact versions of installed WordPress plugins, read from the plugin list when the session can open the dashboard.
+- `access` for content records and `settings.session` in the JSON report, and a "Behind the login" table.
+- Notes when the session makes no difference, was never sent or ended during the scan.
+
+### Changed
+- `--resume` refuses a saved scan that used a session when the new one does not, and the other way round.
+
+### Fixed
+- A guessed address that only redirects no longer counts as a sign of a technology, for example `/index.jsp` for Java.
+- Single angle quotation marks in page titles were shown as character references.
+
 ## 0.5.0 (2026-12-25)
 
 ### Added

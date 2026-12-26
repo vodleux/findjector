@@ -44,7 +44,7 @@ jobs:
       contents: read
       security-events: write
     env:
-      VERSION: v0.5.0
+      VERSION: v0.6.0
       FINDJECTOR_NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
     steps:
       - name: Install Findjector
@@ -68,6 +68,21 @@ jobs:
 ```
 
 Replace `example.com` with a target you are authorised to scan. Pin `VERSION` to a release you have reviewed.
+
+## Scanning behind a login
+
+Keep the session in a secret and write it to a file, so that it does not appear in the process list or the log:
+
+```yaml
+      - env:
+          SESSION: ${{ secrets.SCAN_SESSION }}
+        run: |
+          umask 077
+          printf '%s\n' "$SESSION" > "$RUNNER_TEMP/session.txt"
+          findjector -q scan https://example.com/account --header "@$RUNNER_TEMP/session.txt" -o reports/
+```
+
+The secret holds one header per line, for example `Cookie: sessionid=…` or `Authorization: Bearer …`. Use an account made for this purpose with few rights.
 
 ## Tracking changes between runs
 

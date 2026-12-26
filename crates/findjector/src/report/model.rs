@@ -161,6 +161,8 @@ pub struct SettingsSummary {
     pub ports: String,
     #[serde(default)]
     pub port_connections_per_second: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SafeText>,
     pub online_intel: bool,
     pub content_wordlist_entries: usize,
     pub subdomain_wordlist_entries: usize,
@@ -400,6 +402,17 @@ pub struct ContentRecord {
     pub sources: Vec<ContentSource>,
     pub reason: SafeText,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<PageAccess>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageAccess {
+    LoginOnly,
+    Differs,
+    Open,
+    Unchecked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

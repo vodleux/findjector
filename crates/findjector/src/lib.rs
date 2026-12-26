@@ -21,6 +21,7 @@ pub mod report;
 pub mod sanitize;
 pub mod scan;
 pub mod scope;
+pub mod session;
 pub mod state;
 pub mod takeover;
 pub mod terminal;

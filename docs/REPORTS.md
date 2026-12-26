@@ -37,6 +37,8 @@ Content `sources` are `seed`, `crawl`, `redirect`, `robots`, `sitemap`, `script`
 
 Posture findings never contain cookie values or other secrets; cookies are named, with the missing attributes. Cookies that are being deleted (empty value, `Max-Age=0` or an expiry in 1970) are not reported. A Content-Security-Policy delivered in a `<meta http-equiv>` tag counts for script checks but not for framing, because browsers ignore `frame-ancestors` there.
 
+Pages from a crawl with a session carry `access`: `login_only` (without the session there is no page), `differs` (without it the page has other content), `open` (linked only behind the login, but the same without it) or `unchecked`. Such a record describes the page as the signed-in user sees it, and its `reason` names the status without the session. `settings.session` lists the names of the cookies and headers and where they were sent, never their values. Compare such a report with one that used a session too; otherwise `findjector diff` lists every page behind the login as added or removed.
+
 The `sources` of a content record list every discovery method that reached the URL before the host's budget ran out, so they can differ between two scans of the same host. `findjector diff` compares records by URL and status, not by their sources.
 
 Each technology contains its version, `confidence` and the reason for it, every signal that supported it (kind, URL, evidence), the CPE, lifecycle data (`end_of_life`, latest release in the cycle, whether the detected version is behind it) and `findings`.

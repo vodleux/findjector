@@ -11,6 +11,7 @@ Findjector talks to systems that may be hostile. This document lists what it def
 | Passive sources (crt.sh, CertSpotter, Wayback Machine) | Untrusted data | Names and archived URLs filtered to the target scope; names validated as hostnames |
 | Intel feeds (NVD, OSV, KEV, EPSS, Exploit-DB, endoflife.date, WPVulnerability, Debian and Ubuntu package records) | Untrusted data from fixed HTTPS endpoints | TLS always verified, size caps, schema validation, CVE identifier validation |
 | Reports and checkpoints read back (`diff`, `recheck`, `--resume`) | Untrusted files | Size caps, schema version check, every text field re-sanitised, links rebuilt from validated identifiers |
+| Session (`--cookie`, `--header`) | Secret of the operator | Sent only to the origins it belongs to, hidden in every response before analysis, never logged, saved in a checkpoint or reported |
 | External rule files (`--rules`) | Operator supplied | Strict schema, compiled-size limits, same-origin probe paths only |
 | Config file and environment | Operator supplied | Unknown keys rejected, values bounded, API key never logged |
 
@@ -26,6 +27,8 @@ Findjector talks to systems that may be hostile. This document lists what it def
 - **Port check.** Connections go only to addresses that in-scope names resolved to and that pass the address policy; the address that was checked is the one that is connected to. Addresses of CDNs, website builders, app platforms and other parties are left out, see [ARCHITECTURE.md](ARCHITECTURE.md#port-check). Findjector never sends a user name, a password or a command that changes anything. Services that do not greet first receive one fixed request: `INFO server` (Redis), `version` (Memcached), `srvr` (ZooKeeper), the TLS question of PostgreSQL, `buildInfo` (MongoDB), the pre-login packet of SQL Server, and the opening packet of AMQP, Remote Desktop, SMB and VNC. Ports without a known service receive a TLS handshake and an HTTP `GET`. When such a port answers neither, it receives the fixed requests above (without SMB and VNC) one after another, each on its own connection. Ports of printers and industrial control systems (102, 502, 515, 789, 1911, 1962, 2404, 4911, 5094, 9100 to 9107, 9600, 20000, 44818, 47808) are never written to.
 - **TLS on service ports.** To read a mail or FTP greeting behind TLS, the certificate is recorded but not verified: nothing confidential is sent, and the greeting is treated as hostile either way. Websites on other ports are verified like every other site.
 - **Methods.** The HTTP client used for targets sends only `GET` requests; it refuses `POST` by construction. The intel client may send `POST` with a JSON body, only to the configured OSV endpoint.
+- **Session.** `--cookie` and `--header` are sent only to the scheme, host and port of the target, to its `www` counterpart and to every `--session-host`, all of which must be in scope. Subdomains, other ports, plain HTTP (unless the target is written with `http://`), redirect targets elsewhere and intel sources never receive them. Headers that control the connection, such as `Host` or `Transfer-Encoding`, are refused.
+- **Requests with a session.** Only `GET`, no forms, no wordlist, and no address that looks like an action: words such as `logout`, `delete` or `revoke` anywhere in the path or query, words such as `clear`, `run` or `publish` at its end, parameters that carry a one-time token, and scripts known to act when they are opened. This is a filter on names. An application that changes data on `GET` under a neutral name is not protected by it.
 - **Discovered names.** Host names found in page text, scripts, headers, redirects and certificates go through the same scope check and address policy as everything else. They are resolved before anything is fetched from them, names that do not resolve are dropped, and the total number of hosts stays under `--max-hosts`.
 - **Certificates.** The peer certificate is parsed by a small bounded DER reader (at most 64 KiB, at most 500 names, no recursion) only to report names, issuer and validity; it plays no part in TLS verification, which rustls performs.
 
@@ -36,6 +39,7 @@ Findjector talks to systems that may be hostile. This document lists what it def
 
 - Text read back from reports and checkpoints is cleaned field by field, and anything printed to the terminal is filtered again.
 - All target-derived text passes through `SafeText`: ANSI and C1 escape sequences, OSC hyperlinks and titles, control characters, bidirectional overrides and zero-width characters are removed, length is capped, and common secrets (private keys, JWTs, cloud and service tokens, password assignments) are masked.
+- The values of a session, and the values the site sets in their place, are replaced with `[session]` in response headers and bodies before they are analysed. Values shorter than eight characters are not treated as secret. A site can still show other private data behind a login, such as names in page titles.
 - URLs in reports have credentials removed and sensitive query values masked.
 - Markdown output escapes markup and renders target URLs as code spans; links are only generated for validated CVE and Exploit-DB identifiers.
 - The HTML report contains no JavaScript, loads nothing external, and sets `default-src 'none'`; target URLs are shown as text, not links.
@@ -49,7 +53,7 @@ Findjector talks to systems that may be hostile. This document lists what it def
 - Clippy denies `unwrap`, `expect`, `panic`, indexing and slicing, unchecked arithmetic and lossy casts outside tests; the release profile keeps overflow checks.
 - Regular expressions use the `regex` crate (no backtracking) with compiled-size limits.
 - No subprocesses and no dynamic code loading.
-- Fuzz targets cover sanitisation, version and CPE parsing, HTML analysis, decompression, robots/sitemap/JavaScript parsing, service greetings, intel feed parsing, rule files and report rendering.
+- Fuzz targets cover sanitisation, version and CPE parsing, HTML analysis, decompression, robots/sitemap/JavaScript parsing, service greetings, sessions, intel feed parsing, rule files and report rendering.
 
 ## Review notes for this release
 
@@ -158,10 +162,21 @@ An eighth review read every module again before 0.3.0:
 | Report files | Names cut at 80 characters could collide and overwrite an earlier report | Long names carry a hash of the full name |
 | Intel age | A cache file dated in the future stayed fresh | Timestamps more than an hour ahead are ignored |
 
+A ninth review covered scans with a session before 0.6.0, with WordPress and Django as test applications whose databases were compared before and after the scan:
+
+| Area | Problem | Fix |
+| --- | --- | --- |
+| Hiding the session | A value was missed when only some of its characters were percent-encoded, as in a link path | Values are matched character by character in every spelling; a property test mixes them at random |
+| Hiding the session | Fuzzing found a value with a long run of backslashes that was shown, because only four ways to read the text were followed at a time | Every way is followed, and a text that would take too long is replaced as a whole |
+| Links that act | WordPress creates a draft when the editor is opened and locks the post for others, and hides its welcome panel through a plain link | Editor screens and such links are left out |
+| Sign-in pages | WordPress starts another session when a signed-in user opens the login page | Sign-in pages are not opened with the session |
+| Page labels | Public feeds counted as pages that open without a login although they are only linked behind it | A page counts only when it was reached through a page that needs the login |
+
 ## Operator responsibilities
 
 - Only scan systems you are authorised to test. A domain target includes every subdomain, and some subdomains may point to third-party infrastructure.
 - The port check reaches the whole server. On shared hosting it belongs to the hosting provider; use `--no-ports` unless the provider allows it. Connections to many ports can trigger alerts or a temporary block of your address.
+- A session lets Findjector open whatever that user can open. Use an account made for the scan with few rights, sign it out afterwards, and pass the session as `@FILE`: a value on the command line is visible in the process list and stays in the shell history.
 - `--allow-private` lets Findjector reach internal networks from the machine it runs on. Use it only for lab targets.
 - Reports describe a target's weaknesses. Store and share them accordingly.
 - Debian and Ubuntu package records can remove CVEs from the findings. The removed CVEs are listed in the report with the reason, so you can check them.

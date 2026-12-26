@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,12 +29,15 @@ use crate::output::Console;
 use crate::ports::engine::Engine;
 use crate::ports::stage::{Memory, NamedHost, PortStage};
 use crate::report::model::{
-    AddressReport, Confidence, HostReport, IntelSourceStatus, Note, ScanReport, SettingsSummary,
-    SubdomainSection, SubdomainSource, Summary, Technology, ToolInfo, technologies_mut,
+    AddressReport, Confidence, ContentSource, HostReport, IntelSourceStatus, Note, ScanReport,
+    SettingsSummary, SubdomainSection, SubdomainSource, Summary, Technology, ToolInfo,
+    technologies_mut,
 };
 use crate::report::{self, compute_summary};
 use crate::sanitize::SafeText;
 use crate::scope::{self, AddressPolicy, Scope, Target};
+use crate::session::LoginSession;
+use crate::session::pass::PassRequest;
 use crate::state::{self, Checkpoint, Loaded};
 use crate::takeover;
 
@@ -64,6 +67,7 @@ struct HostJob {
     skip_exposure: bool,
     entry: Option<Url>,
     seeds: Vec<Url>,
+    session: Option<Arc<LoginSession>>,
     cancel: Cancel,
 }
 
@@ -161,6 +165,7 @@ async fn run_host(job: HostJob) -> (HostReport, BTreeSet<String>) {
         skip_exposure,
         entry,
         seeds,
+        session,
         cancel,
     } = job;
     let mut watched = Watched {
@@ -185,14 +190,37 @@ async fn run_host(job: HostJob) -> (HostReport, BTreeSet<String>) {
                 concurrency,
                 words,
                 wordlist_enabled: true,
-                entry,
-                seeds,
+                entry: entry.clone(),
+                seeds: seeds
+                    .into_iter()
+                    .map(|url| (url, ContentSource::Archive))
+                    .collect(),
+                settled: HashSet::new(),
                 cancel: cancel.clone(),
             },
             &mut watched,
         )
         .await
     };
+    let mut exposures = exposure::from_content(&outcome.records);
+    let mut signed_in_findings = Vec::new();
+    if let Some(session) = session.filter(|session| session.covers(&live.origin))
+        && !cancel.is_cancelled()
+        && !client.is_unhealthy(&live.origin)
+    {
+        signed_in_findings = PassRequest {
+            client: &client,
+            session,
+            origin: &live.origin,
+            entry: entry.as_ref(),
+            settings: &settings,
+            concurrency,
+            crawl: !skip_content,
+            cancel: &cancel,
+        }
+        .run(&mut outcome, &mut watched)
+        .await;
+    }
     let Watched {
         mut collector,
         pages,
@@ -220,7 +248,6 @@ async fn run_host(job: HostJob) -> (HostReport, BTreeSet<String>) {
         extra_requests = extra_requests.saturating_add(requests);
         technologies.extend(extensions);
     }
-    let mut exposures = exposure::from_content(&outcome.records);
     if !skip_exposure && healthy(&client) {
         let (found, requests) = exposure::run(&client, &live.origin, &cancel).await;
         extra_requests = extra_requests.saturating_add(requests);
@@ -228,6 +255,7 @@ async fn run_host(job: HostJob) -> (HostReport, BTreeSet<String>) {
     }
     let mut posture = crate::posture::assess_response(&live.landing);
     pages.merge_into(&mut posture);
+    posture.extend(signed_in_findings);
     let tls = crate::posture::tls_for(&live.landing).map(|(summary, findings)| {
         posture.extend(findings);
         summary
@@ -518,9 +546,9 @@ fn open_checkpoint(
     notes: &mut Vec<Note>,
 ) -> Result<Checkpoint, String> {
     let Some(path) = &plan.resume else {
-        return Ok(Checkpoint::new(target_input));
+        return Ok(Checkpoint::new(target_input, plan.session.is_some()));
     };
-    match state::load_or_start(path, target_input) {
+    match state::load_or_start(path, target_input, plan.session.is_some()) {
         Ok(Loaded::Fresh(checkpoint)) => Ok(checkpoint),
         Ok(Loaded::Resumed(checkpoint)) => {
             let message = messages::resume_loaded(checkpoint.hosts.len());
@@ -619,6 +647,7 @@ struct HostScan<'a> {
     words: Arc<Vec<String>>,
     archived: &'a BTreeMap<String, Vec<Url>>,
     entry: Option<&'a Url>,
+    session: Option<&'a Arc<LoginSession>>,
     target: &'a str,
     cancel: &'a Cancel,
 }
@@ -664,6 +693,7 @@ async fn scan_hosts(
                 skip_content: scan.plan.skip_content,
                 skip_exposure: scan.plan.skip_exposure,
                 seeds,
+                session: scan.session.cloned(),
                 cancel: scan.cancel.clone(),
             }));
         }
@@ -791,6 +821,7 @@ fn settings_summary(
         takeover_checks: run_subdomains && !plan.skip_takeover,
         ports: crate::ports::list::describe(&plan.ports),
         port_connections_per_second: settings.port_connections_per_second(),
+        session: None,
         online_intel: !plan.offline,
         content_wordlist_entries: sizes.content,
         subdomain_wordlist_entries: sizes.subdomain,
@@ -837,6 +868,7 @@ struct Prepared {
     scope: Scope,
     domain: String,
     run_subdomains: bool,
+    session: Option<Arc<LoginSession>>,
 }
 
 fn prepare(session: &mut Session<'_>) -> Result<Prepared, String> {
@@ -859,6 +891,18 @@ fn prepare(session: &mut Session<'_>) -> Result<Prepared, String> {
     {
         session.notes.push(Note::warning("wordlist", message));
     }
+    let scope = Scope::for_target(&target);
+    let login = match &session.plan.session {
+        Some(credentials) => Some(Arc::new(LoginSession::new(credentials, &target, &scope)?)),
+        None => None,
+    };
+    if login.is_some() && session.settings.insecure {
+        session.notes.push(Note::warning(
+            "session",
+            messages::SESSION_OVER_UNVERIFIED_TLS,
+        ));
+        session.console.warn(messages::SESSION_OVER_UNVERIFIED_TLS);
+    }
     let checkpoint = open_checkpoint(
         session.plan,
         session.target_input,
@@ -867,7 +911,6 @@ fn prepare(session: &mut Session<'_>) -> Result<Prepared, String> {
     )?;
     let resolver =
         Arc::new(DnsResolver::new(session.settings.resolver).map_err(|error| error.to_string())?);
-    let scope = Scope::for_target(&target);
     let policy = AddressPolicy::for_target(&target, session.settings.allow_private);
     let client = build_target_client(
         session.settings,
@@ -894,6 +937,7 @@ fn prepare(session: &mut Session<'_>) -> Result<Prepared, String> {
         client: Arc::new(client),
         policy,
         scope,
+        session: login,
     })
 }
 
@@ -1063,6 +1107,7 @@ async fn map_and_scan(session: &mut Session<'_>, prepared: &mut Prepared) -> Sur
                     words: Arc::clone(&words),
                     archived: &archived,
                     entry: prepared.target.entry.as_ref(),
+                    session: prepared.session.as_ref(),
                     target: session.target_input,
                     cancel: session.cancel,
                 },
@@ -1301,6 +1346,10 @@ fn finish(
         notes: session.notes,
         summary: Summary::default(),
     };
+    report.settings.session = prepared
+        .session
+        .as_ref()
+        .map(|login| SafeText::from_trusted(&login.describe()));
     report.summary = compute_summary(&report);
     if let Some(events) = &session.plan.events {
         events.emit(&serde_json::json!({
@@ -1331,6 +1380,22 @@ fn finish(
     ScanOutcome { report, exit_code }
 }
 
+fn judge_login(session: &mut Session<'_>, prepared: &Prepared, hosts: &[HostReport]) {
+    let Some(login) = &prepared.session else {
+        return;
+    };
+    let scanned_earlier = hosts
+        .iter()
+        .any(|host| host.content.iter().any(|record| record.access.is_some()));
+    if session.cancel.is_cancelled() || scanned_earlier {
+        return;
+    }
+    if let Some(problem) = login.verdict() {
+        session.notes.push(Note::warning("session", problem));
+        session.console.warn(problem);
+    }
+}
+
 pub async fn run_scan(
     settings: &Settings,
     plan: &ScanPlan,
@@ -1359,6 +1424,7 @@ pub async fn run_scan(
         Err(message) => return session.fail(&message),
     };
     let mut surface = map_and_scan(&mut session, &mut prepared).await;
+    judge_login(&mut session, &prepared, &surface.hosts);
     let store = refresh_intel(
         settings,
         plan.offline,

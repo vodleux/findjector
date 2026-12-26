@@ -818,6 +818,7 @@ mod tests {
             sources: Vec::new(),
             reason: SafeText::from_trusted("x"),
             truncated: false,
+            access: None,
         };
         assert_eq!(from_content(&[record]).len(), 1);
     }

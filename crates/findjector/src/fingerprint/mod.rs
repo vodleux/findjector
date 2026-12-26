@@ -601,6 +601,8 @@ impl ResponseObserver for Collector {
         let rules = Arc::clone(&self.rules);
         if let Some(facts) = facts {
             self.observe_html(response, facts);
+            self.wordpress
+                .observe_plugin_list(&response.url, &response.text());
         }
         if !is_textual(response) {
             return;

@@ -12,8 +12,8 @@ use crate::terminal::{Cell, Column, Table, Tone};
 use super::host_rank;
 use super::model::{
     Confidence, ContentKind, ContentRecord, ContentSource, CveFinding, HostReport,
-    PackageFixStatus, ScanReport, ServiceReport, Severity, SubdomainSource, TakeoverStatus,
-    Technology,
+    PackageFixStatus, PageAccess, ScanReport, ServiceReport, Severity, SubdomainSource,
+    TakeoverStatus, Technology,
 };
 
 const HIDE_FIRST: u8 = 4;
@@ -44,6 +44,7 @@ pub fn tables(report: &ScanReport, full: bool) -> Vec<Table> {
         posture(report, full),
         path_overview(report, full),
         notable_paths(report, full),
+        behind_login(report, full),
         secrets(report, full),
     ]
     .into_iter()
@@ -1111,7 +1112,8 @@ fn notable_paths(report: &ScanReport, full: bool) -> Option<Table> {
     let domain = target_domain(report);
     let mut groups: BTreeMap<(String, u16), PathGroup> = BTreeMap::new();
     for (position, host) in ordered_hosts(report).into_iter().enumerate() {
-        for record in host.content.iter().filter(|record| is_notable(record)) {
+        let public = host.content.iter().filter(|record| record.access.is_none());
+        for record in public.filter(|record| is_notable(record)) {
             let group = groups
                 .entry((path_text(record.url.as_str()), record.status))
                 .or_insert_with(|| PathGroup {
@@ -1158,6 +1160,66 @@ fn notable_paths(report: &ScanReport, full: bool) -> Option<Table> {
         ]);
     }
     overflow(&mut table, ordered.len(), cap(MAX_NOTABLE_PATHS, full));
+    Some(table)
+}
+
+fn access_tone(access: PageAccess) -> Tone {
+    match access {
+        PageAccess::Open => Tone::Warn,
+        PageAccess::LoginOnly | PageAccess::Differs => Tone::Plain,
+        PageAccess::Unchecked => Tone::Dim,
+    }
+}
+
+fn behind_login(report: &ScanReport, full: bool) -> Option<Table> {
+    let domain = target_domain(report);
+    let mut rows: Vec<(PageAccess, String, &HostReport, &ContentRecord)> = Vec::new();
+    for host in ordered_hosts(report) {
+        for record in &host.content {
+            if let Some(access) = record.access
+                && record.kind != ContentKind::Asset
+                && (200..300).contains(&record.status)
+            {
+                rows.push((access, path_text(record.url.as_str()), host, record));
+            }
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let rank = |access: PageAccess| match access {
+        PageAccess::Open => 0_u8,
+        PageAccess::LoginOnly => 1,
+        PageAccess::Differs => 2,
+        PageAccess::Unchecked => 3,
+    };
+    rows.sort_by(|left, right| {
+        rank(left.0)
+            .cmp(&rank(right.0))
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    let mut table = Table::new(
+        messages::VIEW_BEHIND_LOGIN,
+        vec![
+            Column::flexible(messages::VIEW_PATH, 24).keep(),
+            Column::fixed(messages::VIEW_HTTP).right(),
+            Column::fixed(messages::VIEW_ACCESS),
+            Column::flexible(messages::VIEW_TITLE, 12),
+            hosts_column(report, 16),
+        ],
+    );
+    table.caption(&messages::view_records_caption(rows.len()));
+    for (access, path, host, record) in rows.iter().take(cap(MAX_NOTABLE_PATHS, full)) {
+        let label = BTreeSet::from([host.label().into_owned()]);
+        table.push(vec![
+            Cell::new(path, Tone::Bold),
+            status_cell(record.status),
+            Cell::new(messages::access_label(*access), access_tone(*access)),
+            Cell::dim(record.title.as_ref().map_or("—", SafeText::as_str)),
+            Cell::dim(&hosts_text(&label, &domain, full)),
+        ]);
+    }
+    overflow(&mut table, rows.len(), cap(MAX_NOTABLE_PATHS, full));
     Some(table)
 }
 

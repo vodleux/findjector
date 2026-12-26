@@ -74,6 +74,8 @@ fn named_entity(name: &str) -> Option<char> {
         "trade" => Some('™'),
         "laquo" => Some('«'),
         "raquo" => Some('»'),
+        "lsaquo" => Some('‹'),
+        "rsaquo" => Some('›'),
         "lsquo" => Some('‘'),
         "rsquo" => Some('’'),
         "ldquo" => Some('“'),

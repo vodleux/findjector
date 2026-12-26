@@ -11,6 +11,7 @@ use crate::cli::{OutputArgs, Profile, ScanArgs};
 use crate::fsio;
 use crate::messages;
 use crate::ports::list as ports;
+use crate::session::Credentials;
 
 const CONFIG_FILE_LIMIT: u64 = 64 * 1024;
 const DNS_PORT: u16 = 53;
@@ -367,6 +368,7 @@ pub struct ScanPlan {
     pub subdomain_wordlist: Option<PathBuf>,
     pub rules: Vec<PathBuf>,
     pub resume: Option<PathBuf>,
+    pub session: Option<Credentials>,
     pub outputs: ReportOutputs,
     pub events: Option<crate::output::EventSink>,
 }
@@ -694,6 +696,8 @@ impl Settings {
             None if args.profile == Some(Profile::Deep) => ports::extended(),
             None => ports::common(),
         };
+        let session = Credentials::parse(&args.header, &args.cookie, &args.session_host)
+            .map_err(|(field, detail)| ConfigError::InvalidValue { field, detail })?;
         let stem = format!(
             "findjector-{}",
             crate::sanitize::safe_file_component(args.target.as_deref().unwrap_or_default())
@@ -712,6 +716,7 @@ impl Settings {
             subdomain_wordlist: args.subdomain_wordlist.clone(),
             rules: args.rules.clone(),
             resume: args.resume.clone(),
+            session,
             outputs,
             events: None,
         })

@@ -3,6 +3,7 @@
 pub mod bench;
 pub mod dns;
 pub mod http;
+pub mod panel;
 pub mod services;
 
 use std::collections::BTreeSet;

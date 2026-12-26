@@ -16,6 +16,8 @@ pub struct Checkpoint {
     pub version: u32,
     pub target: SafeText,
     pub completed: bool,
+    #[serde(default)]
+    pub session: bool,
     pub subdomains: Option<SubdomainSection>,
     #[serde(default)]
     pub ports: Vec<AddressReport>,
@@ -23,11 +25,12 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub fn new(target: &str) -> Self {
+    pub fn new(target: &str, session: bool) -> Self {
         Self {
             version: STATE_VERSION,
             target: SafeText::from_untrusted(target),
             completed: false,
+            session,
             subdomains: None,
             ports: Vec::new(),
             hosts: Vec::new(),
@@ -50,9 +53,9 @@ pub enum Loaded {
     Resumed(Checkpoint),
 }
 
-pub fn load_or_start(path: &Path, target: &str) -> io::Result<Loaded> {
+pub fn load_or_start(path: &Path, target: &str, session: bool) -> io::Result<Loaded> {
     if !path.exists() {
-        return Ok(Loaded::Fresh(Checkpoint::new(target)));
+        return Ok(Loaded::Fresh(Checkpoint::new(target, session)));
     }
     let bytes = fsio::read_bounded(path, MAX_STATE_BYTES)?;
     let checkpoint: Checkpoint = serde_json::from_slice(&bytes)
@@ -70,7 +73,13 @@ pub fn load_or_start(path: &Path, target: &str) -> io::Result<Loaded> {
         ));
     }
     if checkpoint.completed {
-        return Ok(Loaded::Fresh(Checkpoint::new(target)));
+        return Ok(Loaded::Fresh(Checkpoint::new(target, session)));
+    }
+    if checkpoint.session != session {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            messages::RESUME_SESSION_MISMATCH,
+        ));
     }
     Ok(Loaded::Resumed(checkpoint))
 }
@@ -86,21 +95,23 @@ mod tests {
     #[test]
     fn missing_file_starts_fresh_and_saved_state_resumes() {
         let path = temp_path();
-        let Loaded::Fresh(mut checkpoint) = load_or_start(&path, "example.com").unwrap() else {
+        let Loaded::Fresh(mut checkpoint) = load_or_start(&path, "example.com", false).unwrap()
+        else {
             panic!("expected fresh state");
         };
         checkpoint.subdomains = Some(SubdomainSection::default());
         checkpoint.save(&path).unwrap();
-        let Loaded::Resumed(resumed) = load_or_start(&path, "example.com").unwrap() else {
+        let Loaded::Resumed(resumed) = load_or_start(&path, "example.com", false).unwrap() else {
             panic!("expected resumed state");
         };
         assert!(resumed.subdomains.is_some());
-        assert!(load_or_start(&path, "other.example").is_err());
+        assert!(load_or_start(&path, "example.com", true).is_err());
+        assert!(load_or_start(&path, "other.example", false).is_err());
         let mut done = resumed;
         done.completed = true;
         done.save(&path).unwrap();
         assert!(matches!(
-            load_or_start(&path, "example.com").unwrap(),
+            load_or_start(&path, "example.com", false).unwrap(),
             Loaded::Fresh(_)
         ));
         let _ = std::fs::remove_file(path);
@@ -110,7 +121,7 @@ mod tests {
     fn corrupt_state_is_rejected() {
         let path = temp_path();
         std::fs::write(&path, b"{\"version\":1,").unwrap();
-        assert!(load_or_start(&path, "example.com").is_err());
+        assert!(load_or_start(&path, "example.com", false).is_err());
         let _ = std::fs::remove_file(path);
     }
 }

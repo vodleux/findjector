@@ -5,6 +5,29 @@ const MAX_SEGMENT_REPEATS: usize = 3;
 const MAX_LEARNABLE_SEGMENT_BYTES: usize = 32;
 const HASH_LIKE_MIN_BYTES: usize = 16;
 
+const MAX_ROUTE_VALUE_BYTES: usize = 64;
+
+const ROUTE_KEYS: &[&str] = &[
+    "action",
+    "controller",
+    "do",
+    "mod",
+    "module",
+    "op",
+    "option",
+    "page",
+    "panel",
+    "post_type",
+    "r",
+    "route",
+    "screen",
+    "section",
+    "tab",
+    "task",
+    "taxonomy",
+    "view",
+];
+
 const MEDIA_EXTENSIONS: &[&str] = &[
     "7z", "avi", "bmp", "bz2", "doc", "docx", "eot", "exe", "gif", "gz", "ico", "jpeg", "jpg",
     "mov", "mp3", "mp4", "ogg", "otf", "pdf", "png", "ppt", "pptx", "rar", "svg", "tar", "tgz",
@@ -47,6 +70,45 @@ pub fn fetch_key(url: &Url) -> String {
     } else {
         format!("{}?{}", url.path(), names.join("&"))
     }
+}
+
+fn is_route_value(value: &str) -> bool {
+    (1..=MAX_ROUTE_VALUE_BYTES).contains(&value.len())
+        && value.chars().any(|ch| ch.is_ascii_alphabetic())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':'))
+}
+
+pub fn route_key(url: &Url) -> String {
+    let mut names: Vec<String> = url
+        .query_pairs()
+        .map(|(key, value)| {
+            if ROUTE_KEYS.contains(&key.as_ref()) && is_route_value(&value) {
+                format!("{key}={value}")
+            } else {
+                key.into_owned()
+            }
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        url.path().to_owned()
+    } else {
+        format!("{}?{}", url.path(), names.join("&"))
+    }
+}
+
+pub fn route_of(url: &Url) -> String {
+    let mut routes: Vec<String> = url
+        .query_pairs()
+        .filter(|(key, value)| ROUTE_KEYS.contains(&key.as_ref()) && is_route_value(value))
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    routes.sort();
+    routes.dedup();
+    format!("{}?{}", url.path(), routes.join("&"))
 }
 
 pub fn same_origin(first: &Url, second: &Url) -> bool {
@@ -258,6 +320,20 @@ mod tests {
 
     fn url(text: &str) -> Url {
         Url::parse(text).unwrap()
+    }
+
+    #[test]
+    fn route_keys_tell_pages_behind_one_script_apart() {
+        let key =
+            |path: &str| route_key(&Url::parse(&format!("https://example.com{path}")).unwrap());
+        assert_eq!(key("/admin.php?page=users"), "/admin.php?page=users");
+        assert_ne!(key("/admin.php?page=users"), key("/admin.php?page=mail"));
+        assert_eq!(key("/list?page=2&q=a"), key("/list?page=3&q=b"));
+        assert_eq!(key("/x?id=5&tab=log"), "/x?id&tab=log");
+        assert_eq!(key("/x?page=<script>"), "/x?page");
+        assert_eq!(key("/plain"), "/plain");
+        let route = Url::parse("https://example.com/a.php?z=1&tab=log&page=mail").unwrap();
+        assert_eq!(route_of(&route), "/a.php?page=mail&tab=log");
     }
 
     #[test]

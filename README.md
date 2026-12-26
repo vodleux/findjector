@@ -13,6 +13,7 @@ It is a single self-contained binary written in Rust, statically linked on Linux
 - **Discovery that does not depend on wordlists.** Subdomains come from certificate transparency, the Wayback Machine, DNS records (NS, MX, SOA, SPF, DMARC, SRV), CNAME chains, TLS certificate names, and host names referenced by the pages, scripts, headers and redirects of hosts already found; newly found hosts are scanned in further rounds. Wordlists, permutations and per-zone brute force only add to that.
 - **Crawl and brute force in one engine.** Links, commented-out links, `Link` and `Refresh` headers, `robots.txt`, sitemaps, archived URLs and endpoints found in JavaScript feed the same queue as the wordlist, and every newly found directory gets its own calibration.
 - **Ports that name their software.** Every scan checks about 110 common TCP ports with plain connections, no root and no other tool. A service is named by what it answers, not by its port number, and the versions of SSH, mail, FTP, database and message servers are matched against CVEs like everything else. Websites found on other ports join the scan. Findjector never tries a login, and leaves out addresses that belong to a CDN or to another party.
+- **Pages behind the login.** With the cookies or a header of a logged-in session, Findjector also crawls what only signed-in users see and says which pages need the login and which open without it. The session goes only to the target's own site, never appears in a report, and is not used for links that could sign out, delete or change something.
 - **Per-directory soft-404 detection.** Each directory is probed with random names, and the responses are fingerprinted by structure (tag sequence, text shape, status, redirect target), not just by size. Catch-all pages that answer `200 OK` for everything are suppressed, while real pages that only look similar are kept.
 - **Versions you can trust.** Versions are compared numerically per product (OpenSSL letter releases included). Partial versions, conflicting signals and distribution banners lower the confidence, and low-confidence or unknown versions never produce CVE claims.
 - **Honest vulnerability language.** A finding says *potentially affected* and shows the exact NVD configuration or OSV advisory range that matched. Unbounded "all versions" records are ignored, and products whose version string does not identify a release (such as the CLR number in `X-AspNet-Version`) say so instead of guessing.
@@ -30,9 +31,9 @@ It is a single self-contained binary written in Rust, statically linked on Linux
 Every release ships static Linux binaries (x86_64 and aarch64, musl) and macOS binaries (Intel and Apple silicon) with SHA-256 checksums, a CycloneDX SBOM and Sigstore build provenance. Verify a download before running it:
 
 ```sh
-gh attestation verify findjector-v0.5.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify findjector-v0.6.0-x86_64-unknown-linux-musl.tar.gz \
   --repo vodleux/findjector \
-  --source-ref refs/tags/v0.5.0 \
+  --source-ref refs/tags/v0.6.0 \
   --signer-workflow vodleux/findjector/.github/workflows/release.yml
 ```
 
@@ -96,6 +97,9 @@ Common scan options:
 | `--port-rate N` | New connections per second to one address during the port check (default: 10 times `--rate`, so 100) |
 | `--no-ports` | Skip the port check |
 | `--no-exposure`, `--no-takeover` | Skip exposure or takeover checks |
+| `--cookie COOKIES` | Cookies of a logged-in session, or `@FILE`, see [Scanning behind a login](#scanning-behind-a-login) |
+| `-H, --header HEADER` | Header of a logged-in session such as `Authorization: Bearer …`, or `@FILE` (repeatable) |
+| `--session-host HOST` | Another host of the target that gets the session too (repeatable) |
 | `--rules PATH` | Load extra fingerprint rules (file or directory, repeatable) |
 | `--resume FILE` | Checkpoint the scan and resume it after an interruption |
 | `--offline` | Use only the local intel cache |
@@ -115,8 +119,27 @@ findjector diff out/last-week.json out/today.json --fail-on-new
 findjector recheck out/*.json --in-place --fail-on-new
 findjector scan -T targets.txt --profile quick --fail-on high -o out/
 findjector scan 203.0.113.5 --ports all -o out/
+findjector scan https://example.com/account --cookie @cookies.txt -o out/
 findjector update --cpe php:php --cpe f5:nginx
 ```
+
+### Scanning behind a login
+
+Sign in with your browser, open the network tab of its developer tools, pick a request to the site and copy the value of its `Cookie` header into a file. Then give that file to the scan, with the address of a page that needs the login:
+
+```sh
+findjector scan https://example.com/account --cookie @cookies.txt -o out/
+```
+
+For an API token, use `--header @token.txt` with a line such as `Authorization: Bearer …`. Both options also take the value directly, but then other users of the machine can see it in the process list and it stays in your shell history.
+
+- The normal scan runs first and without the session. Then Findjector crawls the site again with it, starting from the pages it already knows. Wordlist guesses, exposure checks and the port check never use the session.
+- The report marks every page found this way: `login only`, `differs` (other content without the login) or `open` (linked only behind the login, but it opens without it).
+- The session goes to the host in the target and its `www` name, over HTTPS and on the target's port. `--session-host app.example.com` adds a host. Plain HTTP gets it only when the target is written with `http://`.
+- Findjector sends only `GET` requests, submits no form and leaves out addresses that look like an action, such as `/logout`, `/users/7/delete` or links with a one-time token. It cannot recognise every action, and some applications change small things when a page is merely opened. Use a test account with few rights, not an administrator.
+- Values of the session, and values the site renews during the scan, are replaced with `[session]` before anything is analysed or written.
+
+`--max-requests` and `--max-minutes` count for each of the two crawls. If the session has expired, makes no difference or ends during the scan, the report says so.
 
 ### Checking an old report again
 
@@ -130,13 +153,14 @@ Exit codes: `0` success, `1` error, `2` usage error, `3` findings at or above `-
 2. **Live origins.** HTTPS and HTTP probes with redirect tracking inside scope.
 3. **Ports.** Connections to about 110 common ports on every address of the target, at most 100 new connections per second by default. `--profile deep` adds every port up to 1024, and `--ports all` checks all 65,535: about 11 minutes per address, or about 22 when a firewall drops the connections. `--port-rate` changes the pace. Services that greet first are read; Redis, Memcached, ZooKeeper, PostgreSQL, MongoDB, SQL Server, AMQP, Remote Desktop, SMB and VNC get one harmless request each, because they stay silent otherwise. A silent port outside the built-in list that is not a website gets the same requests one after another, so a Redis on port 61234 is still named. Websites on other ports are scanned like the rest unless they show the same page as one already found.
 4. **Content.** Crawl (including commented-out links and `Link`, `Content-Location` and `Refresh` headers), `robots.txt`, sitemaps, archived URLs, JavaScript endpoint extraction and wordlist brute force, with per-directory soft-404 calibration, drift recalibration and trap limits. A path in the target is the starting point.
-5. **Fingerprinting.** Headers, cookies, meta generators, script URLs, page bodies, JavaScript banners and targeted version probes, plus WordPress plugin and theme enumeration (up to 100 per host). Several versions of the same JavaScript library on one site are reported separately. Web servers, languages and modules in the same banner (for example Apache, PHP, OpenSSL, mod_perl, Perl, mod_wsgi and Python) are reported separately.
-6. **Posture.** HSTS, Content-Security-Policy, framing protection, `nosniff`, CORS, cookie attributes, version disclosure, password forms over plain HTTP, the TLS certificate (names, issuer, expiry) and the favicon hash, all taken from responses the scan already receives plus one favicon request.
-7. **Exposures.** Content-verified checks for leaked repositories, environment files, backups, dumps, keys, diagnostics pages, open administration APIs and directory listings.
-8. **More hosts.** Host names referenced by the scanned pages, scripts, headers, redirects and certificates are resolved and scanned in further rounds (three by default).
-9. **Subdomain takeover.** Dangling CNAMEs and unclaimed-resource pages on 15 hosting providers, reported as candidates only.
-10. **Intel.** Exact-version matching against NVD configurations, OSV advisories and WPVulnerability records, checked against Debian and Ubuntu package records where a banner names them, and enriched with KEV, EPSS, Exploit-DB references and end-of-life status.
-11. **Reports.** JSON (schema version 3), Markdown, self-contained HTML, SARIF 2.1.0 and CSV, plus an optional JSON Lines stream.
+5. **Behind the login.** With `--cookie` or `--header`, a second crawl of the target's own site with the session, and a comparison of every page it finds with the view without it.
+6. **Fingerprinting.** Headers, cookies, meta generators, script URLs, page bodies, JavaScript banners and targeted version probes, plus WordPress plugin and theme enumeration (up to 100 per host; exact plugin versions when the session can open the dashboard's plugin list). Several versions of the same JavaScript library on one site are reported separately. Web servers, languages and modules in the same banner (for example Apache, PHP, OpenSSL, mod_perl, Perl, mod_wsgi and Python) are reported separately.
+7. **Posture.** HSTS, Content-Security-Policy, framing protection, `nosniff`, CORS, cookie attributes, version disclosure, password forms over plain HTTP, the TLS certificate (names, issuer, expiry) and the favicon hash, all taken from responses the scan already receives plus one favicon request.
+8. **Exposures.** Content-verified checks for leaked repositories, environment files, backups, dumps, keys, diagnostics pages, open administration APIs and directory listings.
+9. **More hosts.** Host names referenced by the scanned pages, scripts, headers, redirects and certificates are resolved and scanned in further rounds (three by default).
+10. **Subdomain takeover.** Dangling CNAMEs and unclaimed-resource pages on 15 hosting providers, reported as candidates only.
+11. **Intel.** Exact-version matching against NVD configurations, OSV advisories and WPVulnerability records, checked against Debian and Ubuntu package records where a banner names them, and enriched with KEV, EPSS, Exploit-DB references and end-of-life status.
+12. **Reports.** JSON (schema version 3), Markdown, self-contained HTML, SARIF 2.1.0 and CSV, plus an optional JSON Lines stream.
 
 ## Reading the results
 
