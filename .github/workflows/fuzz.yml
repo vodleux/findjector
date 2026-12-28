@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [sanitize, version, cpe, html, decode, discovery_parsers, intel_feeds, rules, report_json]
+        target: [sanitize, version, cpe, html, decode, discovery_parsers, intel_feeds, rules, report_json, greetings, session]
     env:
       FUZZ_TARGET: ${{ matrix.target }}
     steps:
