@@ -220,6 +220,8 @@ async fn run_host(job: HostJob) -> (HostReport, BTreeSet<String>) {
         pages,
     } = watched;
     let mut extra_requests = 0_usize;
+    let interrupted = cancel;
+    let cancel = interrupted.with_time_limit(settings.max_duration);
     let healthy =
         |client: &HttpClient| !cancel.is_cancelled() && !client.is_unhealthy(&live.origin);
     if healthy(&client) {
@@ -260,6 +262,12 @@ async fn run_host(job: HostJob) -> (HostReport, BTreeSet<String>) {
         (None, 0)
     };
     extra_requests = extra_requests.saturating_add(favicon_requests);
+    if cancel.is_cancelled() && !interrupted.is_cancelled() {
+        notes.push(Note::warning(
+            "checks",
+            &messages::checks_time_budget_reached(settings.max_duration.as_secs() / 60),
+        ));
+    }
     posture.sort_by(|left, right| {
         right
             .severity

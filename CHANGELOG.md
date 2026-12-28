@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.2 (2026-12-28)
+
+### Security
+- More secrets on scanned pages are masked in reports: signed links such as `X-Amz-Signature`, session identifiers in the path, names with a prefix or suffix such as `DB_PASSWORD` or `password_reset`, JSON and quoted values with spaces, passwords inside addresses such as `mysql://user:password@host`, and tokens at the point where a long text is cut. Reports written by earlier versions can hold such values in clear.
+- A masked value shows at most a quarter of its characters. Short passwords used to be shown almost completely.
+- Scans with a session no longer open links with accented or non-Latin action words, such as `/çıkış`, `/déconnexion` or `/löschen`, or with a number behind the word, such as `/logout2`. More action words in Turkish, German, French, Spanish, Portuguese and Italian are known.
+- Every address in the local NAT64 range `64:ff9b:1::/48` counts as private, and as cloud metadata when it holds such an address in any position. Some of them counted as public.
+- Web and email addresses in page titles and other text no longer become links in the Markdown report.
+
+### Changed
+- `--max-minutes` also limits the version and exposure checks that follow content discovery. A very slow server could keep them busy for more than ten minutes. The report says when they were cut short.
+- The terminal width is read directly instead of running `stty`, so Findjector starts no other program.
+
+### Fixed
+- CVE summaries are no longer masked when they contain words such as `password:`.
+- CPE names in the Markdown report no longer show backslashes.
+
 ## 0.7.1 (2026-12-26)
 
 ### Fixed

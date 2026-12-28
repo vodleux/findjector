@@ -11,7 +11,8 @@ fuzz_target!(|data: &[u8]| {
     let safe = SafeText::from_untrusted(&text);
     assert!(!safe.as_str().contains('\u{1b}'));
     let escaped = escape_markdown(safe.as_str());
-    assert!(!escaped.contains('<'));
+    assert!(!escaped.replace("@<!-- -->", "@").contains('<'));
+    assert!(!escaped.contains("://"));
     let html = findjector::report::html::escape(&text);
     assert!(!html.contains('<') && !html.contains('"'));
 });

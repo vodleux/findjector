@@ -6,47 +6,70 @@ const MAX_WORDS_IN_AN_ACTION: usize = 4;
 const NEVER: &[&str] = &[
     "abmelden",
     "addtocart",
+    "adicionaraocarrinho",
+    "aggiungialcarrello",
+    "agregaralcarrito",
+    "ajouteraupanier",
+    "anadiralcarrito",
     "apagar",
     "ausloggen",
     "borrar",
+    "cancella",
     "cerrarsesion",
     "cikis",
     "cikisyap",
+    "deconnecter",
     "deconnexion",
     "del",
     "delete",
     "deleteall",
+    "desconectar",
+    "desconectarse",
     "destroy",
     "disconnect",
-    "eliminar",
+    "disconnetti",
+    "effacer",
     "elimina",
+    "eliminar",
     "endsession",
+    "entfernen",
     "erase",
     "esci",
     "excluir",
     "expunge",
     "factoryreset",
     "impersonate",
+    "indenwarenkorb",
     "invalidate",
+    "loeschen",
+    "loggaut",
     "logoff",
     "logout",
-    "loeschen",
+    "losche",
+    "loschen",
     "oturumukapat",
     "poweroff",
     "purge",
     "reboot",
     "remove",
     "removeall",
+    "remover",
     "restart",
     "revoke",
+    "rimuovi",
     "rm",
+    "sair",
     "salir",
+    "sedeconnecter",
     "selfdestruct",
+    "sepeteekle",
+    "sepetekle",
     "shutdown",
     "signoff",
     "signout",
     "sil",
     "supprimer",
+    "terminarsessao",
     "terminate",
     "trash",
     "truncate",
@@ -58,50 +81,111 @@ const NEVER: &[&str] = &[
     "verwijderen",
     "wipe",
     "wyloguj",
+    "выити",
+    "выход",
+    "удалить",
+    "ログアウト",
+    "删除",
+    "削除",
+    "注销",
+    "登出",
+    "退出",
+    "로그아웃",
+    "삭제",
 ];
 
 const ACTIONS: &[&str] = &[
+    "abschicken",
     "accept",
+    "acheter",
+    "acquista",
+    "activar",
     "activate",
+    "activer",
+    "actualizar",
+    "aktiflestir",
+    "aktivieren",
+    "aktualisieren",
+    "annuler",
+    "annulla",
     "approve",
+    "ativar",
+    "atualizar",
     "ban",
+    "baslat",
+    "begen",
+    "bestaetigen",
+    "bestatigen",
+    "bosalt",
     "buy",
     "cancel",
+    "cancelar",
     "checkout",
+    "cikar",
+    "cikart",
     "clear",
     "clone",
+    "comprar",
+    "conferma",
     "confirm",
+    "confirmar",
+    "confirmer",
     "deactivate",
+    "deaktivieren",
     "decline",
+    "degistir",
     "deny",
     "deploy",
+    "desactivar",
+    "desactiver",
+    "desativar",
     "detach",
+    "devredisibirak",
     "disable",
     "dismiss",
+    "dondur",
     "downgrade",
     "downvote",
     "duplicate",
+    "durdur",
     "empty",
     "enable",
+    "engelle",
+    "enviar",
+    "envoyer",
+    "etkinlestir",
     "exec",
     "execute",
     "flush",
     "follow",
+    "gonder",
+    "guncelle",
     "import",
     "install",
+    "invia",
+    "iptal",
     "join",
+    "kaldir",
+    "kapat",
+    "kaufen",
     "kick",
     "kill",
+    "kundigen",
     "leave",
     "lock",
     "mark",
     "merge",
     "migrate",
     "move",
+    "odemeyap",
+    "onayla",
+    "pasiflestir",
     "pay",
+    "paylas",
     "publish",
     "purchase",
     "rebuild",
+    "reddet",
     "regenerate",
     "reindex",
     "reject",
@@ -113,14 +197,21 @@ const ACTIONS: &[&str] = &[
     "rollback",
     "rotate",
     "run",
+    "satinal",
     "send",
+    "senden",
+    "sifirla",
     "start",
     "stop",
+    "stornieren",
     "submit",
     "subscribe",
     "suspend",
+    "svuota",
     "switch",
     "sync",
+    "takipet",
+    "temizle",
     "toggle",
     "transfer",
     "trigger",
@@ -134,8 +225,11 @@ const ACTIONS: &[&str] = &[
     "update",
     "upgrade",
     "upvote",
+    "vaciar",
+    "valider",
     "vote",
     "withdraw",
+    "yayinla",
 ];
 
 const SIGN_IN: &[&str] = &[
@@ -149,6 +243,7 @@ const SIGN_IN: &[&str] = &[
     "girisyap",
     "login",
     "logon",
+    "oturumac",
     "signin",
     "signon",
     "userlogin",
@@ -188,11 +283,37 @@ const WORDPRESS_EDITORS: &[&str] = &[
     "site-editor.php",
 ];
 
+fn plain_letter(ch: char) -> char {
+    match ch {
+        'à'..='å' | 'ą' | 'ă' => 'a',
+        'ç' | 'ć' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è'..='ë' | 'ę' | 'ě' => 'e',
+        'ğ' => 'g',
+        'ì'..='ï' | 'ı' => 'i',
+        'ł' => 'l',
+        'ñ' | 'ń' | 'ň' => 'n',
+        'ò'..='ö' | 'ø' | 'ő' => 'o',
+        'ř' => 'r',
+        'ş' | 'ś' | 'š' | 'ș' => 's',
+        'ţ' | 'ť' | 'ț' => 't',
+        'ù'..='ü' | 'ů' | 'ű' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        'й' => 'и',
+        _ => ch,
+    }
+}
+
+fn is_accent(ch: char) -> bool {
+    matches!(ch, '\u{300}'..='\u{36f}')
+}
+
 fn words(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut after_lowercase = false;
-    for ch in text.chars() {
+    for ch in text.chars().filter(|ch| !is_accent(*ch)) {
         if !ch.is_alphanumeric() {
             found.push(std::mem::take(&mut current));
             after_lowercase = false;
@@ -202,18 +323,33 @@ fn words(text: &str) -> Vec<String> {
             found.push(std::mem::take(&mut current));
         }
         after_lowercase = ch.is_lowercase() || ch.is_numeric();
-        current.extend(ch.to_lowercase());
+        current.extend(
+            ch.to_lowercase()
+                .filter(|lower| !is_accent(*lower))
+                .map(plain_letter),
+        );
     }
     found.push(current);
     found.retain(|word| !word.is_empty());
     found
 }
 
+fn unnumbered(word: &str) -> &str {
+    let digit = |ch: char| ch.is_ascii_digit();
+    let shorter = word.strip_suffix(digit).unwrap_or(word);
+    let shorter = shorter.strip_suffix(digit).unwrap_or(shorter);
+    if shorter.ends_with(digit) {
+        word
+    } else {
+        shorter
+    }
+}
+
 fn holds(list: &[&str], words: &[String]) -> bool {
     (1..=MAX_WORDS_JOINED).any(|size| {
         words
             .windows(size)
-            .any(|window| list.contains(&window.concat().as_str()))
+            .any(|window| list.contains(&unnumbered(&window.concat())))
     })
 }
 
@@ -226,7 +362,7 @@ fn decoded(segment: &str) -> String {
 
 fn starts_session(script: &str) -> bool {
     let name = script.split('.').next().unwrap_or(script);
-    SIGN_IN.contains(&words(name).concat().as_str())
+    SIGN_IN.contains(&unnumbered(&words(name).concat()))
 }
 
 fn is_action(words: &[String]) -> bool {
@@ -320,6 +456,28 @@ mod tests {
             "/admin/login/?next=/admin/",
             "/Account/LogOn.aspx",
             "/uye/giris",
+            "/\u{e7}\u{131}k\u{131}\u{15f}",
+            "/\u{c7}IKI\u{15e}",
+            "/c\u{327}\u{131}k\u{131}s\u{327}",
+            "/d\u{e9}connexion",
+            "/logout2",
+            "/oturum/kapat",
+            "/uyelik/iptal",
+            "/sepet/bo\u{15f}alt",
+            "/konto/l\u{f6}schen/5",
+            "/usu\u{144}",
+            "/profil/g\u{fc}ncelle",
+            "/sepet/temizle",
+            "/sepete-ekle?id=4",
+            "/satin-al",
+            "/\u{fc}r\u{fc}n/\u{e7}\u{131}kar",
+            "/se-deconnecter",
+            "/cerrar-sesi\u{f3}n",
+            "/\u{432}\u{44b}\u{445}\u{43e}\u{434}",
+            "/\u{432}\u{44b}\u{439}\u{442}\u{438}",
+            "/\u{9000}\u{51fa}",
+            "/login2",
+            "/oturum-ac",
         ] {
             assert!(changes(path), "{path}");
         }
@@ -352,9 +510,50 @@ mod tests {
             "/logins/recent",
             "/help/how-to-login",
             "/r\u{e9}sum\u{e9}",
+            "/reports/run2026",
+            "/top10",
+            "/oauth2",
+            "/kald\u{131}r\u{131}m",
+            "/silindir",
+            "/\u{fc}r\u{fc}nler",
+            "/g\u{fc}ncel",
         ] {
             assert!(!changes(path), "{path}");
         }
+    }
+
+    #[test]
+    fn accents_are_ignored_and_other_letters_stay() {
+        for (written, plain) in [
+            ("àåąă", "aaaa"),
+            ("çćč", "ccc"),
+            ("ďđ", "dd"),
+            ("èëęě", "eeee"),
+            ("ğ", "g"),
+            ("ìïı", "iii"),
+            ("ł", "l"),
+            ("ñńň", "nnn"),
+            ("òöøő", "oooo"),
+            ("ř", "r"),
+            ("şśšș", "ssss"),
+            ("ţťț", "ttt"),
+            ("ùüůű", "uuuu"),
+            ("ýÿ", "yy"),
+            ("źżž", "zzz"),
+            ("й", "и"),
+            ("c\u{327}a\u{301}", "ca"),
+            ("xq", "xq"),
+        ] {
+            assert_eq!(words(written), [plain]);
+        }
+    }
+
+    #[test]
+    fn up_to_two_digits_behind_a_word_are_ignored() {
+        assert_eq!(unnumbered("logout"), "logout");
+        assert_eq!(unnumbered("logout2"), "logout");
+        assert_eq!(unnumbered("logout12"), "logout");
+        assert_eq!(unnumbered("run2026"), "run2026");
     }
 
     #[test]

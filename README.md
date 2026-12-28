@@ -31,9 +31,9 @@ It is a single self-contained binary written in Rust, statically linked on Linux
 Every release ships static Linux binaries (x86_64 and aarch64, musl) and macOS binaries (Intel and Apple silicon) with SHA-256 checksums, a CycloneDX SBOM and Sigstore build provenance. Verify a download before running it:
 
 ```sh
-gh attestation verify findjector-v0.7.1-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify findjector-v0.7.2-x86_64-unknown-linux-musl.tar.gz \
   --repo vodleux/findjector \
-  --source-ref refs/tags/v0.7.1 \
+  --source-ref refs/tags/v0.7.2 \
   --signer-workflow vodleux/findjector/.github/workflows/release.yml
 ```
 
@@ -104,7 +104,7 @@ Common scan options:
 | `--resume FILE` | Checkpoint the scan and resume it after an interruption |
 | `--offline` | Use only the local intel cache |
 | `--rate N`, `--concurrency N`, `--parallel-hosts N` | Politeness controls (defaults: 10 req/s, 4, 2) |
-| `--max-depth N`, `--max-requests N`, `--max-minutes N`, `--max-hosts N` | Content-discovery budgets per host; intel downloads during a scan are not counted |
+| `--max-depth N`, `--max-requests N`, `--max-minutes N`, `--max-hosts N` | Content-discovery budgets per host; the version and exposure checks after it get the `--max-minutes` limit again; intel downloads during a scan are not counted |
 | `--resolver IP[:PORT]` | Use a specific DNS resolver |
 | `--allow-private` | Allow loopback and private addresses (lab targets) |
 | `--allow-public-suffix` | Allow a target such as `com`, `co.uk`, `github.io` or a single-label name; every host under it is then in scope |

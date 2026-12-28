@@ -411,8 +411,7 @@ fn embedded_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
         s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 && (s6 != 0 || s7 > 1);
     let is_nat64 = s0 == 0x0064 && s1 == 0xff9b && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0;
     let is_translated = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0xffff && s5 == 0;
-    let is_local_nat64 = s0 == 0x0064 && s1 == 0xff9b && s2 == 0x0001;
-    if is_mapped || is_translated || is_compatible || is_nat64 || is_local_nat64 {
+    if is_mapped || is_translated || is_compatible || is_nat64 {
         return Some(from_tail());
     }
     if s0 == 0x2001 && s1 == 0 {
@@ -428,9 +427,35 @@ fn embedded_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
     None
 }
 
+fn is_local_nat64(address: Ipv6Addr) -> bool {
+    matches!(address.segments(), [0x0064, 0xff9b, 0x0001, ..])
+}
+
+fn hides_metadata(address: Ipv6Addr) -> bool {
+    let bytes = address.octets();
+    [
+        [6, 7, 9, 10],
+        [7, 9, 10, 11],
+        [9, 10, 11, 12],
+        [12, 13, 14, 15],
+    ]
+    .iter()
+    .any(|places| {
+        let embedded = places.map(|place: usize| bytes.get(place).copied().unwrap_or(0));
+        METADATA_V4.contains(&Ipv4Addr::from(embedded))
+    })
+}
+
 fn classify_v6(address: Ipv6Addr) -> AddressClass {
     if METADATA_V6.contains(&address) {
         return AddressClass::Metadata;
+    }
+    if is_local_nat64(address) {
+        return if hides_metadata(address) {
+            AddressClass::Metadata
+        } else {
+            AddressClass::Private
+        };
     }
     if let Some(v4) = embedded_v4(address) {
         return classify_v4(v4);
@@ -666,7 +691,19 @@ mod tests {
         assert_eq!(class_of("2001:db8::1"), AddressClass::Reserved);
         assert_eq!(class_of("fec0::1"), AddressClass::Private);
         assert_eq!(class_of("100::1"), AddressClass::Reserved);
-        assert_eq!(class_of("64:ff9b:1::7f00:1"), AddressClass::Loopback);
+        assert_eq!(class_of("64:ff9b:1::7f00:1"), AddressClass::Private);
+        for metadata in [
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1:a9fe:a9:fe00:808:808",
+            "64:ff9b:1:a9:fe:a9fe:808:808",
+            "64:ff9b:1:0:a9:fea9:fe08:808",
+        ] {
+            assert_eq!(class_of(metadata), AddressClass::Metadata, "{metadata}");
+        }
+        assert_eq!(
+            class_of("64:ff9b:1:a00:0:100:808:808"),
+            AddressClass::Private
+        );
     }
 
     #[test]

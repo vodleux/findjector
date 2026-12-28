@@ -13,37 +13,60 @@ pub const URL_LIMIT: usize = 2048;
 const FILE_COMPONENT_LIMIT: usize = 80;
 const FILE_COMPONENT_HEAD: usize = 60;
 const MASK_PREVIEW_CHARS: usize = 4;
+const MASK_PREVIEW_SHARE: usize = 4;
 const GENERIC_TOKEN_MIN_CHARS: usize = 40;
+const MASK_LOOKAHEAD_CHARS: usize = 512;
 
 const SENSITIVE_QUERY_KEYS: &[&str] = &[
-    "accesstoken",
-    "apikey",
-    "apitoken",
-    "auth",
+    "activationcode",
+    "assertion",
+    "authcode",
     "authorization",
-    "authtoken",
     "bearer",
-    "clientsecret",
     "code",
-    "credential",
-    "credentials",
-    "idtoken",
+    "confirmationcode",
+    "hmac",
+    "invitecode",
     "jwt",
     "key",
+    "nonce",
     "pass",
-    "passwd",
-    "password",
-    "privatetoken",
-    "pwd",
-    "refreshtoken",
-    "secret",
+    "passcode",
+    "pin",
+    "resetcode",
+    "resetkey",
+    "samlresponse",
     "session",
-    "sessionid",
     "sid",
     "sig",
+    "ticket",
+    "verificationcode",
+    "verifycode",
+];
+
+const SENSITIVE_KEY_ENDINGS: &[&str] = &[
+    "accesskey",
+    "accesskeyid",
+    "apikey",
+    "auth",
+    "otp",
+    "privatekey",
+    "pwd",
+    "secretkey",
     "signature",
+];
+
+const SENSITIVE_KEY_PARTS: &[&str] = &[
+    "credential",
+    "csrf",
+    "passphrase",
+    "passwd",
+    "password",
+    "secret",
+    "sessid",
+    "sessionid",
     "token",
-    "xapikey",
+    "xsrf",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -56,7 +79,12 @@ impl SafeText {
     }
 
     pub fn from_untrusted_with_limit(input: &str, max_chars: usize) -> Self {
-        Self(mask_secrets(&strip_unsafe(input, max_chars)))
+        let ahead = strip_unsafe(input, max_chars.saturating_add(MASK_LOOKAHEAD_CHARS));
+        Self(strip_unsafe(&mask_secrets(&ahead), max_chars))
+    }
+
+    pub fn from_publisher(input: &str, max_chars: usize) -> Self {
+        Self(strip_unsafe(input, max_chars))
     }
 
     pub fn from_url(url: &Url) -> Self {
@@ -227,6 +255,17 @@ pub fn strip_unsafe(input: &str, max_chars: usize) -> String {
     output
 }
 
+macro_rules! secret_name {
+    () => {
+        concat!(
+            r"(?i)(?:\b|_)(?:[a-z0-9]{0,40}(?:password|passwd|passphrase|pwd|secret|token|api[_-]?key",
+            r"|access[_-]?key|secret[_-]?key|private[_-]?key|sess(?:ion)?id)|auth)",
+            r"(?:[_-]?(?:value|hash|salt|old|new|confirm|confirmation|prod|production|staging|dev|test|live|[0-9]{1,3}))?",
+            r#"\\{0,3}["']?\]?\s*(?:=>|:=|[=:])\s*"#
+        )
+    };
+}
+
 struct SecretPattern {
     kind: &'static str,
     regex: Regex,
@@ -240,7 +279,7 @@ fn secret_patterns() -> Option<&'static [SecretPattern]> {
 }
 
 fn build_secret_patterns() -> Option<Vec<SecretPattern>> {
-    let definitions: [(&'static str, &'static str, usize, bool); 9] = [
+    let definitions: [(&'static str, &'static str, usize, bool); 12] = [
         (
             messages::SECRET_KIND_PRIVATE_KEY,
             r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----",
@@ -284,8 +323,26 @@ fn build_secret_patterns() -> Option<Vec<SecretPattern>> {
             false,
         ),
         (
+            messages::SECRET_KIND_URL_PASSWORD,
+            r#"(?i)\b[a-z][a-z0-9+.-]{0,30}://[^\s/:@"'<>]{0,200}:([^\s/@"'<>]{1,400})@"#,
+            1,
+            false,
+        ),
+        (
             messages::SECRET_KIND_ASSIGNMENT,
-            r#"(?i)\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth)\b\s*[=:]\s*["']?([^\s"'&;,<>]{4,})"#,
+            concat!(secret_name!(), r#"\\{0,3}"([^"]{4,})"#),
+            1,
+            false,
+        ),
+        (
+            messages::SECRET_KIND_ASSIGNMENT,
+            concat!(secret_name!(), r"\\{0,3}'([^']{4,})"),
+            1,
+            false,
+        ),
+        (
+            messages::SECRET_KIND_ASSIGNMENT,
+            concat!(secret_name!(), r#"([^\s"'&;,<>]{4,})"#),
             1,
             false,
         ),
@@ -322,8 +379,13 @@ fn has_mixed_charset(value: &str) -> bool {
 }
 
 pub fn mask_value(kind: &str, value: &str) -> String {
-    let preview: String = value.chars().take(MASK_PREVIEW_CHARS).collect();
-    messages::masked_secret(kind, &preview, value.chars().count())
+    let length = value.chars().count();
+    let shown = length
+        .checked_div(MASK_PREVIEW_SHARE)
+        .unwrap_or_default()
+        .min(MASK_PREVIEW_CHARS);
+    let preview: String = value.chars().take(shown).collect();
+    messages::masked_secret(kind, &preview, length)
 }
 
 pub fn mask_secrets(text: &str) -> String {
@@ -342,7 +404,33 @@ pub fn mask_secrets(text: &str) -> String {
             })
             .into_owned();
     }
-    current
+    mask_parameters(&current)
+}
+
+fn mask_parameters(text: &str) -> String {
+    static PARAMETER: OnceLock<Option<Regex>> = OnceLock::new();
+    let parameter =
+        PARAMETER.get_or_init(|| Regex::new(r#"([?&;])([\w.%\[\]-]{1,80})=([^\s&;#"'`<>]+)"#).ok());
+    let Some(parameter) = parameter else {
+        return messages::MASKED_ENTIRELY.to_owned();
+    };
+    parameter
+        .replace_all(text, |captures: &Captures<'_>| {
+            let part = |index| captures.get(index).map_or("", |found| found.as_str());
+            let (whole, mark, key, value) = (part(0), part(1), part(2), part(3));
+            if is_hidden(value) || !is_sensitive_query_key(key) {
+                return whole.to_owned();
+            }
+            let masked = mask_value(messages::SECRET_KIND_QUERY, value);
+            format!("{mark}{key}={masked}")
+        })
+        .into_owned()
+}
+
+fn is_hidden(value: &str) -> bool {
+    [messages::MASKED_PREFIX, messages::SESSION_HIDDEN]
+        .iter()
+        .any(|mark| value.starts_with(mark))
 }
 
 fn replace_secret_match(pattern: &SecretPattern, captures: &Captures<'_>) -> String {
@@ -350,7 +438,7 @@ fn replace_secret_match(pattern: &SecretPattern, captures: &Captures<'_>) -> Str
     let Some(value) = captures.get(pattern.value_group) else {
         return whole.to_owned();
     };
-    if value.as_str().starts_with('[') {
+    if is_hidden(value.as_str()) {
         return whole.to_owned();
     }
     if pattern.needs_mixed_charset && !has_mixed_charset(value.as_str()) {
@@ -362,8 +450,10 @@ fn replace_secret_match(pattern: &SecretPattern, captures: &Captures<'_>) -> Str
     }
     let whole_start = captures.get(0).map_or(0, |found| found.start());
     let prefix_len = value.start().saturating_sub(whole_start);
+    let suffix_start = value.end().saturating_sub(whole_start);
     let prefix = whole.get(..prefix_len).unwrap_or_default();
-    format!("{prefix}{masked}")
+    let suffix = whole.get(suffix_start..).unwrap_or_default();
+    format!("{prefix}{masked}{suffix}")
 }
 
 pub fn redact_url(url: &Url) -> String {
@@ -388,7 +478,7 @@ fn redact_query(url: &Url, redacted: &mut Url) {
             let value = if is_sensitive_query_key(&key) && !value.is_empty() {
                 mask_value(messages::SECRET_KIND_QUERY, &value)
             } else {
-                value.into_owned()
+                mask_secrets(&value)
             };
             (key, value)
         })
@@ -399,10 +489,16 @@ fn redact_query(url: &Url, redacted: &mut Url) {
 fn is_sensitive_query_key(key: &str) -> bool {
     let normalized: String = key
         .chars()
-        .filter(|ch| !matches!(ch, '-' | '_' | '.'))
+        .filter(char::is_ascii_alphanumeric)
         .map(|ch| ch.to_ascii_lowercase())
         .collect();
     SENSITIVE_QUERY_KEYS.contains(&normalized.as_str())
+        || SENSITIVE_KEY_ENDINGS
+            .iter()
+            .any(|ending| normalized.ends_with(ending))
+        || SENSITIVE_KEY_PARTS
+            .iter()
+            .any(|part| normalized.contains(part))
 }
 
 pub fn safe_file_component(input: &str) -> String {
@@ -440,7 +536,17 @@ pub fn escape_markdown(input: &str) -> String {
             _ => output.push(ch),
         }
     }
-    output
+    unlink(&output)
+}
+
+fn unlink(text: &str) -> String {
+    static PREFIX: OnceLock<Option<Regex>> = OnceLock::new();
+    let prefix = PREFIX.get_or_init(|| Regex::new(r"(?i)(www)\.").ok());
+    let text = text.replace("://", ":\\//").replace('@', "@<!-- -->");
+    match prefix {
+        Some(prefix) => prefix.replace_all(&text, r"${1}\.").into_owned(),
+        None => text,
+    }
 }
 
 #[cfg(test)]
@@ -630,6 +736,144 @@ mod tests {
         assert!(shown.ends_with("page=2"));
         let plain = Url::parse("https://example.test/a/b?x=1").unwrap();
         assert_eq!(redact_url(&plain), "https://example.test/a/b?x=1");
+    }
+
+    #[test]
+    fn secrets_with_longer_names_and_signed_links_are_masked() {
+        for text in [
+            "DB_PASSWORD=hunter2000",
+            "dbPassword: hunter2000",
+            r#"{"password":"hunter2000"}"#,
+            "client_secret=hunter2000",
+            "password=[hunter2000",
+            r#"{\"password\":\"hunter2000\"}"#,
+            r#"password="my hunter2000 pass""#,
+            "password: 'my hunter2000 pass'",
+            "password => hunter2000",
+            "MY_TOKEN_VALUE=hunter2000",
+            "user[password]=hunter2000",
+            "mysql://root:hunter2000@db/app",
+            "redis://:hunter2000@cache",
+        ] {
+            let shown = SafeText::from_untrusted(text);
+            assert!(!shown.as_str().contains("hunter2000"), "{shown}");
+        }
+        let signature = "a1b2c3d4".repeat(8);
+        let github = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let url = Url::parse(&format!(
+            "https://example.test/a;jsessionid=9F8E7D6C5B4A39281706?X-Amz-Signature={signature}&reset_token=Zx81kQpLm20&PHPSESSID=9f8e7d6c&t={github}&page=2"
+        ))
+        .unwrap();
+        let shown = SafeText::from_url(&url);
+        for secret in [
+            signature.as_str(),
+            "9F8E7D6C5B4A39281706",
+            "Zx81kQpLm20",
+            "9f8e7d6c",
+            github,
+        ] {
+            assert!(!shown.as_str().contains(secret), "{shown}");
+        }
+        assert!(shown.as_str().ends_with("page=2"));
+    }
+
+    #[test]
+    fn query_names_that_hold_a_secret_are_recognised() {
+        for name in [
+            "password_reset",
+            "token_value",
+            "otp",
+            "user%5Bpassword%5D",
+            "AWSAccessKeyId",
+            "ticket",
+            "XSRF-TOKEN",
+        ] {
+            let url = Url::parse(&format!("https://a.test/?{name}=Zx81kQpLm20")).unwrap();
+            let shown = redact_url(&url);
+            assert!(!shown.contains("Zx81kQpLm20"), "{shown}");
+        }
+        for name in ["page", "monkey", "sort", "design", "postcode", "author"] {
+            let url = Url::parse(&format!("https://a.test/?{name}=Zx81kQpLm20")).unwrap();
+            assert_eq!(redact_url(&url), url.as_str());
+        }
+        let nested =
+            Url::parse("https://a.test/?next=https%3A%2F%2Fb.test%2F%3Ftoken%3DZx81kQpLm20")
+                .unwrap();
+        assert!(!redact_url(&nested).contains("Zx81kQpLm20"));
+    }
+
+    #[test]
+    fn ordinary_sentences_and_published_text_stay_readable() {
+        for text in [
+            "OAuth: Improper redirect handling",
+            "Author: Jane Doe",
+            "Visit http://a.test:8080/x or mail me@a.test",
+        ] {
+            assert_eq!(SafeText::from_untrusted(text).as_str(), text);
+        }
+        let published = "The default password: admin1234 is accepted";
+        assert_eq!(SafeText::from_publisher(published, 300).as_str(), published);
+        assert_eq!(SafeText::from_publisher("a\u{1b}[31mb", 300).as_str(), "ab");
+    }
+
+    #[test]
+    fn a_masked_value_shows_at_most_a_quarter_of_itself() {
+        assert_eq!(mask_value("k", "abc"), "[masked: k, 3 chars]");
+        assert_eq!(
+            mask_value("k", "abcdefgh"),
+            "[masked: k, ab\u{2026}, 8 chars]"
+        );
+        assert_eq!(
+            mask_value("k", "abcdefghijklmnopqrst"),
+            "[masked: k, abcd\u{2026}, 20 chars]"
+        );
+    }
+
+    #[test]
+    fn text_around_a_masked_value_is_kept() {
+        assert_eq!(
+            mask_secrets("mysql://root:hunter2000@db/app"),
+            "mysql://root:[masked: password in an address, hu\u{2026}, 10 chars]@db/app"
+        );
+        assert_eq!(
+            mask_secrets("/api?otp=77665544&page=2#top"),
+            "/api?otp=[masked: query parameter, 77\u{2026}, 8 chars]&page=2#top"
+        );
+        assert_eq!(
+            mask_secrets("/api?page=2&sort=name"),
+            "/api?page=2&sort=name"
+        );
+    }
+
+    #[test]
+    fn masking_twice_changes_nothing() {
+        for text in [
+            r#"password="my hunter2000 pass" token=abcdef123456"#,
+            "mysql://root:hunter2000@db/app",
+            "/api?otp=77665544&code=1&sid=[session]",
+            r#"{\"api_key\":\"hunter2000\"}"#,
+        ] {
+            let once = mask_secrets(text);
+            assert_eq!(mask_secrets(&once), once);
+        }
+    }
+
+    #[test]
+    fn a_secret_cut_by_the_length_limit_is_still_masked() {
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        for filler in 250..300 {
+            let text = format!("{} {secret}", "x".repeat(filler));
+            let shown = SafeText::from_untrusted(&text);
+            assert!(!shown.as_str().contains("ghp_abcde"), "{filler}: {shown}");
+            assert!(shown.as_str().chars().count() <= TEXT_LIMIT + 1);
+        }
+    }
+
+    #[test]
+    fn markdown_escape_leaves_no_address_to_turn_into_a_link() {
+        assert_eq!(escape_markdown("https://a.test"), "https:\\//a.test");
+        assert_eq!(escape_markdown("WWW.a.test"), "WWW\\.a.test");
+        assert_eq!(escape_markdown("me@a.test"), "me@<!-- -->a.test");
     }
 
     #[test]

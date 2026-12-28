@@ -63,7 +63,7 @@ pub const CLI_SCAN_RATE: &str = "Max requests per second per host (default: 10)"
 pub const CLI_SCAN_CONCURRENCY: &str = "Concurrent connections per host (default: 4)";
 pub const CLI_SCAN_MAX_DEPTH: &str = "Max directory depth for wordlist brute force (default: 2)";
 pub const CLI_SCAN_MAX_REQUESTS: &str = "Max content-discovery requests per host (default: 2000); version probes and exposure checks add up to about 100";
-pub const CLI_SCAN_MAX_MINUTES: &str = "Max content-discovery time per host, in minutes (default: 10); intel downloads are not counted";
+pub const CLI_SCAN_MAX_MINUTES: &str = "Max content-discovery time per host, in minutes (default: 10); the version and exposure checks after it get the same limit; intel downloads are not counted";
 pub const CLI_SCAN_MAX_HOSTS: &str = "Max hosts for content discovery (default: 25)";
 pub const CLI_RESOLVER: &str = "DNS resolver to use (default: system)";
 pub const CLI_SCAN_ALLOW_PRIVATE: &str =
@@ -112,7 +112,9 @@ pub const CLI_RULES_CHECK_ABOUT: &str = "Validate rule files without scanning";
 
 pub const SECRET_PLACEHOLDER: &str = "[redacted]";
 pub const MASKED_ENTIRELY: &str = "[masked]";
+pub const MASKED_PREFIX: &str = "[masked";
 pub const FALLBACK_FILE_COMPONENT: &str = "target";
+pub const SECRET_KIND_URL_PASSWORD: &str = "password in an address";
 pub const SECRET_KIND_PRIVATE_KEY: &str = "private key";
 pub const SECRET_KIND_JWT: &str = "JWT";
 pub const SECRET_KIND_AWS_KEY: &str = "AWS access key";
@@ -125,6 +127,9 @@ pub const SECRET_KIND_LONG_TOKEN: &str = "long token";
 pub const SECRET_KIND_QUERY: &str = "query parameter";
 
 pub fn masked_secret(kind: &str, preview: &str, length: usize) -> String {
+    if preview.is_empty() {
+        return format!("[masked: {kind}, {length} chars]");
+    }
     format!("[masked: {kind}, {preview}…, {length} chars]")
 }
 
@@ -364,6 +369,10 @@ pub fn content_reason(
 
 pub fn content_request_budget_reached(limit: usize) -> String {
     format!("host request budget reached ({limit})")
+}
+
+pub fn checks_time_budget_reached(minutes: u64) -> String {
+    format!("version and exposure checks stopped after {minutes} min; some were not run")
 }
 
 pub fn content_time_budget_reached(minutes: u64) -> String {

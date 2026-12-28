@@ -370,10 +370,7 @@ impl IntelStore {
                     rows.iter()
                         .map(|row| ExploitReference {
                             edb_id: row.id,
-                            title: SafeText::from_untrusted_with_limit(
-                                &row.description,
-                                TITLE_CHARS,
-                            ),
+                            title: SafeText::from_publisher(&row.description, TITLE_CHARS),
                             url: messages::exploit_db_url(row.id),
                             verified: row.verified,
                         })
@@ -415,7 +412,7 @@ impl IntelStore {
         CveFinding {
             cve: SafeText::from_untrusted(id),
             statement: messages::WORDPRESS_STATEMENT.to_owned(),
-            summary: SafeText::from_untrusted_with_limit(&entry.summary(), SUMMARY_CHARS),
+            summary: SafeText::from_publisher(&entry.summary(), SUMMARY_CHARS),
             published: entry.published().map(SafeText::from_untrusted),
             cvss: entry.score().map(|value| CvssScore {
                 version: SafeText::from_untrusted(&value.version),
@@ -559,7 +556,7 @@ impl IntelStore {
         CveFinding {
             cve: SafeText::from_untrusted(&id),
             statement: messages::OSV_STATEMENT.to_owned(),
-            summary: SafeText::from_untrusted_with_limit(summary, SUMMARY_CHARS),
+            summary: SafeText::from_publisher(summary, SUMMARY_CHARS),
             published: vulnerability
                 .published
                 .as_deref()
@@ -639,7 +636,7 @@ impl IntelStore {
         CveFinding {
             cve: SafeText::from_untrusted(&id),
             statement: messages::CVE_STATEMENT.to_owned(),
-            summary: SafeText::from_untrusted_with_limit(&nvd::english_summary(cve), SUMMARY_CHARS),
+            summary: SafeText::from_publisher(&nvd::english_summary(cve), SUMMARY_CHARS),
             published: cve.published.as_deref().map(SafeText::from_untrusted),
             cvss,
             known_exploited: context.known_exploited,

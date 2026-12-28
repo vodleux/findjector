@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::env;
+#[cfg(unix)]
 use std::fs::File;
 use std::io::IsTerminal;
-use std::process::{Command, Stdio};
 
 use crate::config::ENV_NO_COLOR;
 use crate::messages;
@@ -13,7 +13,6 @@ const MAX_WIDTH: usize = 220;
 const DEFAULT_TERMINAL_WIDTH: usize = 100;
 const DEFAULT_PIPE_WIDTH: usize = 140;
 const CELL_LIMIT: usize = 8_000;
-const STTY_PATHS: [&str; 2] = ["/bin/stty", "/usr/bin/stty"];
 const ELLIPSIS: char = '…';
 const SQUEEZE_FLOOR: usize = 3;
 
@@ -81,7 +80,7 @@ pub fn stdout_width() -> usize {
 
 pub fn terminal_width() -> usize {
     columns_from_env()
-        .or_else(columns_from_stty)
+        .or_else(columns_from_tty)
         .unwrap_or(DEFAULT_TERMINAL_WIDTH)
         .clamp(MIN_WIDTH, MAX_WIDTH)
 }
@@ -93,27 +92,16 @@ fn columns_from_env() -> Option<usize> {
         .filter(|columns| *columns > 0)
 }
 
-fn columns_from_stty() -> Option<usize> {
+#[cfg(unix)]
+fn columns_from_tty() -> Option<usize> {
     let tty = File::open("/dev/tty").ok()?;
-    let program = STTY_PATHS
-        .iter()
-        .find(|path| std::path::Path::new(path).exists())?;
-    let output = Command::new(program)
-        .arg("size")
-        .stdin(Stdio::from(tty))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
-    text.split_whitespace()
-        .nth(1)?
-        .parse::<usize>()
-        .ok()
-        .filter(|columns| *columns > 0)
+    let size = rustix::termios::tcgetwinsize(&tty).ok()?;
+    Some(usize::from(size.ws_col)).filter(|columns| *columns > 0)
+}
+
+#[cfg(not(unix))]
+fn columns_from_tty() -> Option<usize> {
+    None
 }
 
 fn char_width(ch: char) -> usize {

@@ -28,7 +28,7 @@ Findjector talks to systems that may be hostile. This document lists what it def
 - **TLS on service ports.** To read a mail or FTP greeting behind TLS, the certificate is recorded but not verified: nothing confidential is sent, and the greeting is treated as hostile either way. Websites on other ports are verified like every other site.
 - **Methods.** The HTTP client used for targets sends only `GET` requests; it refuses `POST` by construction. The intel client may send `POST` with a JSON body, only to the configured OSV endpoint.
 - **Session.** `--cookie` and `--header` are sent only to the scheme, host and port of the target, to its `www` counterpart and to every `--session-host`, all of which must be in scope. Subdomains, other ports, plain HTTP (unless the target is written with `http://`), redirect targets elsewhere and intel sources never receive them. Headers that control the connection, such as `Host` or `Transfer-Encoding`, are refused.
-- **Requests with a session.** Only `GET`, no forms, no wordlist, and no address that looks like an action: words such as `logout`, `delete` or `revoke` anywhere in the path or query, words such as `clear`, `run` or `publish` at its end, parameters that carry a one-time token, and scripts known to act when they are opened. This is a filter on names. An application that changes data on `GET` under a neutral name is not protected by it.
+- **Requests with a session.** Only `GET`, no forms, no wordlist, and no address that looks like an action: words such as `logout`, `delete` or `revoke` anywhere in the path or query, words such as `clear`, `run` or `publish` at its end, common words of other languages with or without accents, parameters that carry a one-time token, and scripts known to act when they are opened. This is a filter on names. An application that changes data on `GET` under a neutral name is not protected by it.
 - **Discovered names.** Host names found in page text, scripts, headers, redirects and certificates go through the same scope check and address policy as everything else. They are resolved before anything is fetched from them, names that do not resolve are dropped, and the total number of hosts stays under `--max-hosts`.
 - **Certificates.** The peer certificate is parsed by a small bounded DER reader (at most 64 KiB, at most 500 names, no recursion) only to report names, issuer and validity; it plays no part in TLS verification, which rustls performs.
 
@@ -38,10 +38,10 @@ Findjector talks to systems that may be hostile. This document lists what it def
 ## Output safety
 
 - Text read back from reports and checkpoints is cleaned field by field, and anything printed to the terminal is filtered again.
-- All target-derived text passes through `SafeText`: ANSI and C1 escape sequences, OSC hyperlinks and titles, control characters, bidirectional overrides and zero-width characters are removed, length is capped, and common secrets (private keys, JWTs, cloud and service tokens, password assignments) are masked.
+- All target-derived text passes through `SafeText`: ANSI and C1 escape sequences, OSC hyperlinks and titles, control characters, bidirectional overrides and zero-width characters are removed, length is capped, and common secrets (private keys, JWTs, cloud and service tokens, values assigned to names such as `DB_PASSWORD`, passwords in addresses) are masked. Secrets are recognised by their form or by the name next to them; a short random value without either, such as `/reset/Zx81kQ`, is shown.
 - The values of a session, and the values the site sets in their place, are replaced with `[session]` in response headers and bodies before they are analysed. Values shorter than eight characters are not treated as secret. A site can still show other private data behind a login, such as names in page titles.
-- URLs in reports have credentials removed and sensitive query values masked.
-- Markdown output escapes markup and renders target URLs as code spans; links are only generated for validated CVE and Exploit-DB identifiers.
+- URLs in reports have credentials removed, query values with a sensitive name masked, and secrets in the path and in other query values masked. A masked value shows at most a quarter of its characters.
+- Markdown output escapes markup and renders target URLs as code spans; links are only generated for validated CVE and Exploit-DB identifiers, and web and email addresses in other text are written so that a renderer does not turn them into links.
 - The HTML report contains no JavaScript, loads nothing external, and sets `default-src 'none'`; target URLs are shown as text, not links.
 - CSV cells that start with `=`, `+`, `-`, `@`, tab, carriage return, `|` or `%` are prefixed so spreadsheets do not treat them as formulas.
 - Exposure checks record what was found, never the content: `.env` findings list variable names only, password and key files report counts and headers only.
@@ -179,6 +179,16 @@ A tenth review covered the Red Hat package records before 0.7.0. Apache packages
 | Module advisories | An advisory for a module names every package in it, also those it did not change, so a fix for `mod_http2` looked like a fix for Apache | A repeated build is not a fix; the CVE stays without a verdict |
 | Rebuilds | Fixes for extended support were offered to CentOS and Rocky Linux, which never receive them | Such a CVE counts as unpatched there |
 | Recheck | With incomplete data, CVEs that the package records had ruled out came back from the earlier report | The exclusion wins |
+
+An eleventh review covered the published 0.7.1 before 0.7.2:
+
+| Area | Problem | Fix |
+| --- | --- | --- |
+| Secret masking | Only exact, short names were known, so signed links, path session identifiers, `DB_PASSWORD` and JSON values were shown, and a token at the length limit was cut before it was masked | Names match by part and ending, quoted values and passwords in addresses are recognised, and masking comes before cutting |
+| Links that act | Accented and non-Latin words were compared letter by letter, so `/çıkış` ended the session that `/cikis` kept | Letters are compared without accents, and more languages are listed |
+| Address policy | In the local NAT64 range only the last 32 bits were read | The whole range is private, and metadata addresses are found in every position |
+| Markdown report | Addresses in page titles became links | They are written so that they stay text |
+| Time limit | `--max-minutes` did not cover the version and exposure checks | They get the same limit |
 
 ## Operator responsibilities
 

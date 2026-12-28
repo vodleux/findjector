@@ -222,7 +222,7 @@ fn technology(out: &mut String, tech: &Technology) {
         );
     }
     if let Some(cpe) = &tech.cpe {
-        line(out, &format!("- {}: `{}`", messages::REPORT_CPE, md(cpe)));
+        line(out, &format!("- {}: {}", messages::REPORT_CPE, code(cpe)));
     }
     if let Some(life) = &tech.lifecycle {
         let mut text = format!(
@@ -808,6 +808,7 @@ mod tests {
         assert_eq!(code("http://evil.test/a`b|c"), "`http://evil.test/a'b¦c`");
         let text = render(&fixtures::report_with_services());
         assert!(text.contains("`http://target.test/admin/`"));
+        assert!(text.contains("`cpe:2.3:a:php:php:7.4.3:*:*:*:*:*:*:*`"));
     }
 
     #[test]

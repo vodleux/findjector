@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 #[derive(Debug, Default)]
 struct State {
@@ -12,7 +13,10 @@ struct State {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<State>);
+pub struct Cancel {
+    state: Arc<State>,
+    deadline: Option<Instant>,
+}
 
 impl Cancel {
     pub fn new() -> Self {
@@ -20,21 +24,37 @@ impl Cancel {
     }
 
     pub fn cancel(&self) {
-        self.0.cancelled.store(true, Ordering::SeqCst);
-        self.0.notify.notify_waiters();
+        self.state.cancelled.store(true, Ordering::SeqCst);
+        self.state.notify.notify_waiters();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.cancelled.load(Ordering::SeqCst)
+        self.state.cancelled.load(Ordering::SeqCst)
+            || self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    pub fn with_time_limit(&self, limit: Duration) -> Self {
+        let end = Instant::now().checked_add(limit);
+        Self {
+            state: Arc::clone(&self.state),
+            deadline: self.deadline.into_iter().chain(end).min(),
+        }
     }
 
     pub async fn cancelled(&self) {
-        let mut notified = pin!(self.0.notify.notified());
+        let mut notified = pin!(self.state.notify.notified());
         notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }
-        notified.await;
+        match self.deadline {
+            Some(deadline) => {
+                let _ = tokio::time::timeout_at(deadline, notified).await;
+            }
+            None => notified.await,
+        }
     }
 
     pub async fn sleep(&self, duration: Duration) -> bool {
@@ -48,6 +68,22 @@ impl Cancel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_time_limit_stops_its_own_part_and_nothing_else() {
+        let whole = Cancel::new();
+        let part = whole.with_time_limit(Duration::from_millis(30));
+        assert!(!part.is_cancelled());
+        assert!(!part.sleep(Duration::from_secs(60)).await);
+        assert!(part.is_cancelled());
+        assert!(!whole.is_cancelled());
+        let longer = part.with_time_limit(Duration::from_secs(60));
+        assert!(longer.is_cancelled());
+        let other = whole.with_time_limit(Duration::from_secs(60));
+        assert!(!other.is_cancelled());
+        whole.cancel();
+        assert!(other.is_cancelled());
+    }
 
     #[tokio::test]
     async fn cancelling_wakes_waiters_and_sleepers() {
