@@ -30,16 +30,17 @@ fuzz_target!(|data: &[u8]| {
     let session = LoginSession::new(&credentials, &target, &Scope::for_target(&target))
         .expect("no further hosts");
     assert!(!session.covers(&Url::parse("https://example.org/").expect("fixed address")));
+    let headers = session.request_headers();
+    let sent = headers
+        .get("cookie")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split("; ").find_map(|pair| pair.strip_prefix("sid=")))
+        .unwrap_or_default()
+        .trim_matches('"');
     let renewed = format!("sid={second}; Path=/");
     session.follow_renewals(&Headers::from_pairs(&[("set-cookie", &renewed)]));
     let _ = session.request_headers();
 
-    let sent = first
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .trim_matches('"');
     let mut headers = Headers::from_pairs(&[("x-echo", page)]);
     let mut body = format!("{page}{sent}{page}").into_bytes();
     session.redact(&mut headers, &mut body);
